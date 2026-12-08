@@ -1,6 +1,22 @@
 import Foundation
 import os.log
 
+// MARK: - Telegram 인라인 버튼 & 업데이트 모델
+
+struct TelegramInlineButton: Sendable {
+    let text: String
+    let callbackData: String
+}
+
+struct TelegramUpdate: Sendable {
+    let updateId: Int
+    let chatId: String?
+    let messageText: String?
+    let messageDate: Date?
+    let callbackQueryId: String?
+    let callbackData: String?
+}
+
 // MARK: - Telegram Bot API 서비스
 
 actor TelegramService {
@@ -68,7 +84,11 @@ actor TelegramService {
 
     // MARK: - 텍스트 메시지 전송
 
-    func sendMessage(text: String, silent: Bool = false) async throws {
+    func sendMessage(
+        text: String,
+        silent: Bool = false,
+        inlineButtons: [[TelegramInlineButton]]? = nil
+    ) async throws {
         let settings = AppSettings.shared
         guard let token = KeychainHelper.shared.readToken(), !token.isEmpty else {
             throw SendError.tokenNotConfigured
@@ -87,11 +107,17 @@ actor TelegramService {
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "chat_id": settings.chatId,
             "text": text,
             "disable_notification": silent
         ]
+        if let inlineButtons, !inlineButtons.isEmpty {
+            let keyboard = inlineButtons.map { row in
+                row.map { ["text": $0.text, "callback_data": $0.callbackData] }
+            }
+            body["reply_markup"] = ["inline_keyboard": keyboard]
+        }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -107,6 +133,77 @@ actor TelegramService {
         }
 
         logger.info("Telegram sendMessage success")
+    }
+
+    // MARK: - 업데이트 롱폴링 (원격 명령어 / 인라인 버튼 수신)
+
+    func getUpdates(offset: Int?, timeout: Int = 20) async throws -> [TelegramUpdate] {
+        guard let token = KeychainHelper.shared.readToken(), !token.isEmpty else {
+            throw SendError.tokenNotConfigured
+        }
+
+        var components = URLComponents(string: "\(baseURL)/bot\(token)/getUpdates")
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "timeout", value: "\(timeout)"),
+            URLQueryItem(name: "allowed_updates", value: "[\"message\",\"callback_query\"]")
+        ]
+        if let offset {
+            queryItems.append(URLQueryItem(name: "offset", value: "\(offset)"))
+        }
+        components?.queryItems = queryItems
+
+        guard let url = components?.url else {
+            throw SendError.telegramApiError(description: "잘못된 URL")
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = TimeInterval(timeout + 15)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw SendError.networkError(statusCode: 0)
+        }
+
+        guard httpResponse.statusCode == 200 else {
+            let desc = parseErrorDescription(from: data) ?? "HTTP \(httpResponse.statusCode)"
+            if httpResponse.statusCode == 409 {
+                throw SendError.networkError(statusCode: 409)
+            }
+            throw SendError.telegramApiError(description: desc)
+        }
+
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = json["result"] as? [[String: Any]] else {
+            return []
+        }
+
+        return results.compactMap { parseUpdate($0) }
+    }
+
+    // MARK: - 인라인 버튼 콜백 응답
+
+    func answerCallbackQuery(callbackQueryId: String, text: String?) async throws {
+        guard let token = KeychainHelper.shared.readToken(), !token.isEmpty else {
+            throw SendError.tokenNotConfigured
+        }
+
+        let urlString = "\(baseURL)/bot\(token)/answerCallbackQuery"
+        guard let url = URL(string: urlString) else { return }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        var body: [String: Any] = ["callback_query_id": callbackQueryId]
+        if let text {
+            body["text"] = text
+        }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        _ = try? await URLSession.shared.data(for: request)
     }
 
     // MARK: - 연결 테스트 (Bot 이름 반환)
@@ -165,7 +262,7 @@ actor TelegramService {
 
     private func formatCaption() -> String {
         let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
         formatter.locale = Locale(identifier: "ko_KR")
         return formatter.string(from: Date())
     }
@@ -175,6 +272,59 @@ actor TelegramService {
               let description = json["description"] as? String
         else { return nil }
         return description
+    }
+
+    private func parseUpdate(_ dict: [String: Any]) -> TelegramUpdate? {
+        guard let updateId = dict["update_id"] as? Int else { return nil }
+
+        if let callback = dict["callback_query"] as? [String: Any],
+           let callbackId = callback["id"] as? String {
+            let data = callback["data"] as? String
+            let message = callback["message"] as? [String: Any]
+            let chat = message?["chat"] as? [String: Any]
+            let chatId = extractChatId(from: chat)
+            return TelegramUpdate(
+                updateId: updateId,
+                chatId: chatId,
+                messageText: nil,
+                messageDate: nil,
+                callbackQueryId: callbackId,
+                callbackData: data
+            )
+        }
+
+        if let message = dict["message"] as? [String: Any] {
+            let chat = message["chat"] as? [String: Any]
+            let chatId = extractChatId(from: chat)
+            let text = message["text"] as? String
+            let date: Date? = (message["date"] as? TimeInterval).map { Date(timeIntervalSince1970: $0) }
+            return TelegramUpdate(
+                updateId: updateId,
+                chatId: chatId,
+                messageText: text,
+                messageDate: date,
+                callbackQueryId: nil,
+                callbackData: nil
+            )
+        }
+
+        return TelegramUpdate(
+            updateId: updateId,
+            chatId: nil,
+            messageText: nil,
+            messageDate: nil,
+            callbackQueryId: nil,
+            callbackData: nil
+        )
+    }
+
+    private func extractChatId(from chat: [String: Any]?) -> String? {
+        guard let raw = chat?["id"] else { return nil }
+        if let intId = raw as? Int64 { return String(intId) }
+        if let intId = raw as? Int { return String(intId) }
+        if let numId = raw as? NSNumber { return numId.stringValue }
+        if let strId = raw as? String { return strId }
+        return nil
     }
 }
 

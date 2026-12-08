@@ -18,6 +18,7 @@
 		92C465E414C5F12FD58ACB0B /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6356B55697E4611F846DB08B /* AppDelegate.swift */; };
 		A4FE62E2DA56338E416C663E /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4EDE6A86CF830ECA6FE21CB6 /* AppSettings.swift */; };
 		BD45B1D321F2373C2C6D6B36 /* PermissionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52DBB26D58279D459990AF97 /* PermissionService.swift */; };
+		DE42242497D002CD7CF0DF85 /* TelegramBotPollingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D53A2068B1E8386A85B42F8 /* TelegramBotPollingService.swift */; };
 		DF6E9C9EEFEEF9488D6C4E11 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 75F497738E37DFE0E770229D /* Assets.xcassets */; };
 		E86B4A4B2CDACB0BDCB3C281 /* AppCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2AA7619C4077437B035D0D5 /* AppCoordinator.swift */; };
 		E86C61CB9086429C592140DE /* PermissionGuideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E88B5053C43722BE1D8AD104 /* PermissionGuideView.swift */; };
@@ -30,6 +31,7 @@
 		11CF16BC57CDFCA6075616F6 /* CaptureResult.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureResult.swift; sourceTree = "<group>"; };
 		19859CC3DBEE30F93E8EB741 /* ScreenWatcherApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenWatcherApp.swift; sourceTree = "<group>"; };
 		30C0C25EF855205232E5A1D9 /* CaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureService.swift; sourceTree = "<group>"; };
+		4D53A2068B1E8386A85B42F8 /* TelegramBotPollingService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramBotPollingService.swift; sourceTree = "<group>"; };
 		4E3AAC1C00CBB57CFD905C6D /* WalletAuthReminderService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalletAuthReminderService.swift; sourceTree = "<group>"; };
 		4EDE6A86CF830ECA6FE21CB6 /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
 		52DBB26D58279D459990AF97 /* PermissionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionService.swift; sourceTree = "<group>"; };
@@ -68,6 +70,7 @@
 				BA896E00B29FCE4F7349E8F1 /* KeychainHelper.swift */,
 				52DBB26D58279D459990AF97 /* PermissionService.swift */,
 				BE6BDAAD2978A5D9F1FE2E8F /* ScheduleService.swift */,
+				4D53A2068B1E8386A85B42F8 /* TelegramBotPollingService.swift */,
 				943C8EB7FFADF8760491505D /* TelegramService.swift */,
 				4E3AAC1C00CBB57CFD905C6D /* WalletAuthReminderService.swift */,
 			);
@@ -197,6 +200,7 @@
 				768FBF34FEB974214700927F /* ScheduleService.swift in Sources */,
 				66AC5DFAFF750CD043FDB449 /* ScreenWatcherApp.swift in Sources */,
 				EFE4396A211AE6BEC0D227C6 /* SettingsView.swift in Sources */,
+				DE42242497D002CD7CF0DF85 /* TelegramBotPollingService.swift in Sources */,
 				4473B9057B16D7D0A5544AFC /* TelegramService.swift in Sources */,
 				73D439FAB94DE4B421C1B48E /* WalletAuthReminderService.swift in Sources */,
 			);

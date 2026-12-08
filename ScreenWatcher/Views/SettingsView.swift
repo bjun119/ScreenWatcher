@@ -13,6 +13,9 @@ struct SettingsView: View {
     @State private var showPermissionGuide: Bool = false
     @State private var showSavedConfirmation: Bool = false
     @State private var showAuthConfirmation: Bool = false
+    @State private var showResetAuthConfirmation: Bool = false
+    @State private var showManualAuthEditor: Bool = false
+    @State private var manualAuthDate: Date = Date()
     @State private var now: Date = Date()
     @State private var permissionStatus: PermissionStatus = PermissionService.shared.checkStatus()
 
@@ -154,51 +157,186 @@ struct SettingsView: View {
 
     private var variationalSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("Variational 재인증 관리", systemImage: "key.fill")
-                .font(.headline)
+            HStack {
+                Label("Variational 재인증 관리", systemImage: "key.fill")
+                    .font(.headline)
 
-            Text(walletStatusText)
-                .font(.subheadline)
-                .foregroundColor(walletStatusColor)
+                Spacer()
 
-            Button("Variational 인증 완료") {
-                showAuthConfirmation = true
+                Toggle("알림 사용", isOn: $settings.variationalReminderEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
             }
-            .buttonStyle(.borderedProminent)
-            .alert("Variational 인증 완료", isPresented: $showAuthConfirmation) {
-                Button("확인", role: .destructive) {
-                    coordinator.markVariationalAuthenticated()
-                    now = Date()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(walletStatusText)
+                    .font(.subheadline)
+                    .foregroundColor(walletStatusColor)
+
+                if let lastAuth = currentLastAuthDate {
+                    Text("만료 예정: \(WalletAuthReminderService.formatExpirationDate(lastAuth))")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
-                Button("취소", role: .cancel) {}
-            } message: {
-                Text("Variational 지갑 인증을 실제로 완료하셨나요?\n인증 타이머가 오늘 날짜로 초기화됩니다.")
+
+                if let snoozeDate = currentSnoozeUntil, now < snoozeDate {
+                    HStack(spacing: 8) {
+                        Label("알림 일시 중지 중 (\(WalletAuthReminderService.formatTimeOnly(snoozeDate))까지)", systemImage: "bell.slash.fill")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+
+                        Button("해제") {
+                            coordinator.clearVariationalSnooze()
+                            now = Date()
+                        }
+                        .buttonStyle(.link)
+                        .controlSize(.small)
+                    }
+                }
             }
 
-            Toggle("알림음 켜기 (무음 해제)", isOn: $settings.variationalNotificationSound)
+            HStack(spacing: 8) {
+                Button("Variational 인증 완료") {
+                    showAuthConfirmation = true
+                }
+                .buttonStyle(.borderedProminent)
+                .alert("Variational 인증 완료", isPresented: $showAuthConfirmation) {
+                    Button("확인", role: .destructive) {
+                        coordinator.markVariationalAuthenticated()
+                        showManualAuthEditor = false
+                        now = Date()
+                    }
+                    Button("취소", role: .cancel) {}
+                } message: {
+                    Text("Variational 지갑 인증을 실제로 완료하셨나요?\n인증 타이머가 현재 시각으로 초기화됩니다.")
+                }
 
-            Text("마지막 인증으로부터 6일 경과 시 텔레그램 알림을 전송합니다.")
+                Button(showManualAuthEditor ? "시각 수정 닫기" : "인증 시각 수정") {
+                    manualAuthDate = currentLastAuthDate ?? Date()
+                    showManualAuthEditor.toggle()
+                }
+                .buttonStyle(.bordered)
+
+                if currentLastAuthDate != nil {
+                    Button("초기화") {
+                        showResetAuthConfirmation = true
+                    }
+                    .buttonStyle(.bordered)
+                    .alert("인증 기록 초기화", isPresented: $showResetAuthConfirmation) {
+                        Button("초기화", role: .destructive) {
+                            coordinator.resetVariationalAuthentication()
+                            showManualAuthEditor = false
+                            now = Date()
+                        }
+                        Button("취소", role: .cancel) {}
+                    } message: {
+                        Text("저장된 Variational 인증 기록을 삭제하시겠습니까?")
+                    }
+                }
+            }
+
+            if showManualAuthEditor {
+                HStack(spacing: 8) {
+                    DatePicker(
+                        "인증 일시",
+                        selection: $manualAuthDate,
+                        in: ...Date(),
+                        displayedComponents: [.date, .hourAndMinute]
+                    )
+                    .labelsHidden()
+
+                    Button("적용") {
+                        coordinator.markVariationalAuthenticated(at: manualAuthDate)
+                        showManualAuthEditor = false
+                        now = Date()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(8)
+                .background(Color(NSColor.controlBackgroundColor))
+                .cornerRadius(6)
+            }
+
+            if settings.variationalReminderEnabled {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("알림음 켜기 (무음 해제)", isOn: $settings.variationalNotificationSound)
+
+                    Toggle("텔레그램 원격 제어 (버튼 / /auth, /status, /snooze)", isOn: Binding(
+                        get: { settings.variationalRemoteControlEnabled },
+                        set: { newValue in
+                            settings.variationalRemoteControlEnabled = newValue
+                            coordinator.refreshTelegramBotPolling()
+                        }
+                    ))
+
+                    Toggle("캡쳐 시 화면에서 세션 만료 문구 자동 감지", isOn: $settings.detectSessionExpiredOnCapture)
+
+                    Toggle("야간 방해금지 시간대 사용", isOn: $settings.variationalQuietHoursEnabled)
+
+                    if settings.variationalQuietHoursEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("방해금지:")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+
+                                Picker("시작 시", selection: $settings.variationalQuietStartHour) {
+                                    ForEach(0..<24, id: \.self) { Text("\($0)시") }
+                                }
+                                .labelsHidden()
+                                .frame(width: 70)
+
+                                Text("~")
+
+                                Picker("종료 시", selection: $settings.variationalQuietEndHour) {
+                                    ForEach(0..<24, id: \.self) { Text("\($0)시") }
+                                }
+                                .labelsHidden()
+                                .frame(width: 70)
+                            }
+
+                            Toggle("긴급 단계(만료 3시간 전·만료 초과)는 방해금지 무시", isOn: $settings.variationalBypassQuietOnUrgent)
+                                .font(.caption)
+                        }
+                        .padding(.leading, 16)
+                    }
+                }
+            }
+
+            Text("6일 경과 시 단계별 알림을 전송하며, 만료 초과 시 주기 캡쳐 메시지에도 경고 문구를 함께 표시합니다.")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
     }
 
+    private var currentLastAuthDate: Date? {
+        UserDefaults.standard.object(forKey: "variationalLastAuthDate") as? Date
+    }
+
+    private var currentSnoozeUntil: Date? {
+        UserDefaults.standard.object(forKey: "variationalSnoozeUntil") as? Date
+    }
+
     private var walletStatusColor: Color {
-        // actor isolation 우회: 동기적으로 UserDefaults에서 직접 읽기
-        guard let lastAuth = UserDefaults.standard.object(forKey: "variationalLastAuthDate") as? Date else {
+        guard settings.variationalReminderEnabled else { return .secondary }
+        guard let lastAuth = currentLastAuthDate else {
             return .secondary
         }
-        let elapsed = now.timeIntervalSince(lastAuth)
+        let elapsed = max(0, now.timeIntervalSince(lastAuth))
         if elapsed >= 7 * 86400 { return .red }
         if elapsed >= 6 * 86400 { return .orange }
         return .green
     }
 
     private var walletStatusText: String {
-        guard let lastAuth = UserDefaults.standard.object(forKey: "variationalLastAuthDate") as? Date else {
+        guard settings.variationalReminderEnabled else {
+            return "Variational 재인증 알림이 꺼져 있습니다."
+        }
+        guard let lastAuth = currentLastAuthDate else {
             return "인증 기록 없음 — 인증 완료 버튼을 눌러 시작하세요."
         }
-        let elapsed = now.timeIntervalSince(lastAuth)
+        let elapsed = max(0, now.timeIntervalSince(lastAuth))
         let days = Int(elapsed / 86400)
         let hours = Int((elapsed.truncatingRemainder(dividingBy: 86400)) / 3600)
         let minutes = Int((elapsed.truncatingRemainder(dividingBy: 3600)) / 60)
@@ -222,15 +360,19 @@ struct SettingsView: View {
             Label("캡쳐 주기", systemImage: "clock.fill")
                 .font(.headline)
 
-            let presets = [1, 5, 10, 30, 60, 0]
-            let presetLabels = ["1분", "5분", "10분", "30분", "1시간", "직접 입력"]
+            let presets = [1, 2, 3, 4, 5, 10, 20, 30, 60, 0]
+            let presetLabels = ["1분", "2분", "3분", "4분", "5분", "10분", "20분", "30분", "1시간", "직접 입력"]
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 5)
 
-            HStack(spacing: 8) {
+            LazyVGrid(columns: columns, spacing: 8) {
                 ForEach(Array(zip(presets, presetLabels)), id: \.0) { preset, label in
-                    Toggle(label, isOn: Binding(
+                    Toggle(isOn: Binding(
                         get: { settings.captureIntervalPreset == preset },
                         set: { if $0 { settings.captureIntervalPreset = preset } }
-                    ))
+                    )) {
+                        Text(label)
+                            .frame(maxWidth: .infinity)
+                    }
                     .toggleStyle(.button)
                     .controlSize(.small)
                 }
@@ -445,6 +587,7 @@ struct SettingsView: View {
             _ = KeychainHelper.shared.saveToken(tokenInput)
         }
         coordinator.restartSchedule()
+        coordinator.refreshTelegramBotPolling()
 
         withAnimation {
             showSavedConfirmation = true

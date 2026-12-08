@@ -5,13 +5,23 @@ import AppKit
 import ApplicationServices
 import os.log
 
-// MARK: - 연결 오류 배너 감지 결과
+// MARK: - 화면 OCR 분석 결과 (오류 배너 + 세션 만료)
 
 struct ErrorBannerDetection: Sendable {
     /// Vision 정규화 좌표계 (0.0~1.0, 좌하단 원점) 기준 배너 중앙 좌표
     let normalizedCenter: CGPoint
     /// 감지된 텍스트 목록 (로깅용)
     let matchedTexts: [String]
+}
+
+struct SessionExpiredDetection: Sendable {
+    /// 감지된 세션 만료/재인증 문구
+    let matchedText: String
+}
+
+struct ScreenAnalysisResult: Sendable {
+    let errorBanner: ErrorBannerDetection?
+    let sessionExpired: SessionExpiredDetection?
 }
 
 // MARK: - 연결 오류 배너 감지 및 자동 클릭 서비스
@@ -56,15 +66,34 @@ final class ErrorBannerService: Sendable {
         }
     }
 
-    // MARK: - 오류 배너 감지 (Vision OCR)
+    // MARK: - 화면 통합 분석 (Vision OCR 1회 실행으로 오류 배너 + 세션 만료 동시 감지)
 
-    func detectErrorBanner(in cgImage: CGImage) async -> ErrorBannerDetection? {
-        await Task.detached(priority: .userInitiated) { [self] in
-            self.detectErrorBannerSync(in: cgImage)
+    func analyzeScreen(
+        in cgImage: CGImage,
+        detectErrorBanner: Bool,
+        detectSessionExpired: Bool
+    ) async -> ScreenAnalysisResult {
+        guard detectErrorBanner || detectSessionExpired else {
+            return ScreenAnalysisResult(errorBanner: nil, sessionExpired: nil)
+        }
+        return await Task.detached(priority: .userInitiated) { [self] in
+            self.analyzeScreenSync(
+                in: cgImage,
+                detectErrorBanner: detectErrorBanner,
+                detectSessionExpired: detectSessionExpired
+            )
         }.value
     }
 
-    private func detectErrorBannerSync(in cgImage: CGImage) -> ErrorBannerDetection? {
+    func detectErrorBanner(in cgImage: CGImage) async -> ErrorBannerDetection? {
+        await analyzeScreen(in: cgImage, detectErrorBanner: true, detectSessionExpired: false).errorBanner
+    }
+
+    private func analyzeScreenSync(
+        in cgImage: CGImage,
+        detectErrorBanner: Bool,
+        detectSessionExpired: Bool
+    ) -> ScreenAnalysisResult {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["en-US"]
@@ -77,13 +106,30 @@ final class ErrorBannerService: Sendable {
             try handler.perform([request])
         } catch {
             logger.error("Vision OCR 실행 실패: \(error.localizedDescription)")
-            return nil
+            return ScreenAnalysisResult(errorBanner: nil, sessionExpired: nil)
         }
 
         guard let observations = request.results, !observations.isEmpty else {
-            return nil
+            return ScreenAnalysisResult(errorBanner: nil, sessionExpired: nil)
         }
 
+        let bannerResult = detectErrorBanner
+            ? findErrorBanner(in: cgImage, observations: observations)
+            : nil
+        let sessionResult = detectSessionExpired
+            ? findSessionExpired(in: observations)
+            : nil
+
+        return ScreenAnalysisResult(
+            errorBanner: bannerResult,
+            sessionExpired: sessionResult
+        )
+    }
+
+    private func findErrorBanner(
+        in cgImage: CGImage,
+        observations: [VNRecognizedTextObservation]
+    ) -> ErrorBannerDetection? {
         // 1. 동일 계열 오류 문구 매칭
         var matches: [MatchedObservation] = []
         for observation in observations {
@@ -144,6 +190,42 @@ final class ErrorBannerService: Sendable {
             normalizedCenter: center,
             matchedTexts: texts
         )
+    }
+
+    // MARK: - 지갑 세션 만료 / 재인증 화면 감지
+
+    private func findSessionExpired(
+        in observations: [VNRecognizedTextObservation]
+    ) -> SessionExpiredDetection? {
+        let patterns = [
+            "session expired",
+            "session has expired",
+            "signature expired",
+            "authentication expired",
+            "login expired",
+            "please reconnect",
+            "reconnect your wallet",
+            "reconnect wallet",
+            "wallet disconnected",
+            "re-authenticate",
+            "reauthenticate"
+        ]
+
+        for observation in observations {
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            let rawText = candidate.string
+            let normalized = rawText
+                .lowercased()
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if patterns.contains(where: { normalized.contains($0) }) {
+                logger.info("화면 세션 만료 문구 감지: \(rawText)")
+                return SessionExpiredDetection(matchedText: rawText)
+            }
+        }
+
+        return nil
     }
 
     // MARK: - 텍스트 시그니처 매칭

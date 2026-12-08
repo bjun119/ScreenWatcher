@@ -36,29 +36,52 @@ final class AppCoordinator: ObservableObject {
         isEnabled = AppSettings.shared.isEnabled
         if isEnabled { startSchedule() }
         startReminderTimer()
+        refreshTelegramBotPolling()
     }
 
-    // MARK: - Variational 재인증 알림 타이머
+    // MARK: - Variational 재인증 알림 타이머 (1분 주기 정밀 점검)
 
     private func startReminderTimer() {
         reminderTimer?.invalidate()
-        reminderTimer = Timer.scheduledTimer(withTimeInterval: 30 * 60, repeats: true) { _ in
-            Task {
+        reminderTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
                 await WalletAuthReminderService.shared.checkAndNotify()
+                self?.updateMenuBarIcon()
             }
         }
         RunLoop.main.add(reminderTimer!, forMode: .common)
         // 앱 시작 직후 1회 즉시 점검
         Task {
             await WalletAuthReminderService.shared.checkAndNotify()
+            updateMenuBarIcon()
         }
     }
 
-    func markVariationalAuthenticated() {
+    func markVariationalAuthenticated(at date: Date = Date()) {
         Task {
-            await WalletAuthReminderService.shared.markAuthenticated()
+            await WalletAuthReminderService.shared.markAuthenticated(at: date)
+            updateMenuBarIcon()
         }
-        updateMenuBarIcon()
+    }
+
+    func resetVariationalAuthentication() {
+        Task {
+            await WalletAuthReminderService.shared.resetAuthentication()
+            updateMenuBarIcon()
+        }
+    }
+
+    func clearVariationalSnooze() {
+        Task {
+            await WalletAuthReminderService.shared.clearSnooze()
+            updateMenuBarIcon()
+        }
+    }
+
+    func refreshTelegramBotPolling() {
+        Task {
+            await TelegramBotPollingService.shared.refreshState()
+        }
     }
 
     // MARK: - 스케줄 제어
@@ -106,31 +129,57 @@ final class AppCoordinator: ObservableObject {
         do {
             let captured = try await CaptureService.shared.captureMainDisplayWithMetadata()
             var imageDataToSend = captured.jpegData
-            var captionNote: String? = nil
+            var captionNotes: [String] = []
 
-            if AppSettings.shared.autoClickErrorBanner,
-               let detection = await ErrorBannerService.shared.detectErrorBanner(in: captured.cgImage) {
-                logger.info("연결 오류 배너 감지: \(detection.matchedTexts.joined(separator: " | "))")
+            let settings = AppSettings.shared
+            let shouldDetectBanner = settings.autoClickErrorBanner
+            let shouldDetectSession = settings.variationalReminderEnabled && settings.detectSessionExpiredOnCapture
 
-                if ErrorBannerService.shared.hasAccessibilityPermission() {
-                    let clicked = await ErrorBannerService.shared.click(
-                        normalizedPoint: detection.normalizedCenter,
-                        in: captured.displayBounds
-                    )
-                    if clicked {
-                        logger.info("배너 중앙 클릭 완료 — 5초 대기 후 재캡쳐")
-                        try? await Task.sleep(nanoseconds: 5_000_000_000)
-                        let recaptured = try await CaptureService.shared.captureMainDisplayWithMetadata()
-                        imageDataToSend = recaptured.jpegData
-                        captionNote = "🔄 연결 오류 배너 감지 → 자동 클릭 후 재캡쳐"
+            if shouldDetectBanner || shouldDetectSession {
+                let analysis = await ErrorBannerService.shared.analyzeScreen(
+                    in: captured.cgImage,
+                    detectErrorBanner: shouldDetectBanner,
+                    detectSessionExpired: shouldDetectSession
+                )
+
+                // 1) 연결 오류 배너 감지 → 배너 중앙 클릭 → 5초 대기 후 재캡쳐
+                if let detection = analysis.errorBanner {
+                    logger.info("연결 오류 배너 감지: \(detection.matchedTexts.joined(separator: " | "))")
+
+                    if ErrorBannerService.shared.hasAccessibilityPermission() {
+                        let clicked = await ErrorBannerService.shared.click(
+                            normalizedPoint: detection.normalizedCenter,
+                            in: captured.displayBounds
+                        )
+                        if clicked {
+                            logger.info("배너 중앙 클릭 완료 — 5초 대기 후 재캡쳐")
+                            try? await Task.sleep(nanoseconds: 5_000_000_000)
+                            let recaptured = try await CaptureService.shared.captureMainDisplayWithMetadata()
+                            imageDataToSend = recaptured.jpegData
+                            captionNotes.append("🔄 연결 오류 배너 감지 → 자동 클릭 후 재캡쳐")
+                        }
+                    } else {
+                        logger.warning("손쉬운 사용 권한이 없어 오류 배너 자동 클릭을 건너뜁니다.")
+                        captionNotes.append("⚠️ 연결 오류 배너 감지 (손쉬운 사용 권한 필요)")
                     }
-                } else {
-                    logger.warning("손쉬운 사용 권한이 없어 오류 배너 자동 클릭을 건너뜁니다.")
-                    captionNote = "⚠️ 연결 오류 배너 감지 (손쉬운 사용 권한 필요)"
+                }
+
+                // 2) OCR로 실제 세션 만료 / 지갑 재연결 문구 감지
+                if let sessionExpired = analysis.sessionExpired {
+                    captionNotes.append("🚨 화면에서 지갑 세션 만료 감지")
+                    await WalletAuthReminderService.shared.notifySessionExpiredDetected(
+                        matchedText: sessionExpired.matchedText
+                    )
                 }
             }
 
-            try await TelegramService.shared.sendPhoto(imageDataToSend, captionNote: captionNote)
+            // 3) Variational 지갑 인증 만료 초과 시 주기 캡쳐 메시지에 경고 문구 추가
+            if let expiredWarning = await WalletAuthReminderService.shared.expiredCaptionWarning() {
+                captionNotes.append(expiredWarning)
+            }
+
+            let combinedCaption = captionNotes.isEmpty ? nil : captionNotes.joined(separator: "\n")
+            try await TelegramService.shared.sendPhoto(imageDataToSend, captionNote: combinedCaption)
             lastResult = .success(sentAt: Date())
             logger.info("전송 성공")
         } catch let error as SendError {

@@ -17,7 +17,17 @@ macOS 메뉴바 앱 — 주기적으로 화면을 캡쳐해 Telegram으로 자�
 
 ## 버전
 
-- **최신**: v0.4.0 (2026-12-08)
+- **최신**: v0.5.0 (2026-12-08)
+  - 캡쳐 주기 프리셋 확장 (`2분, 3분, 4분, 20분` 추가, 5×2 그리드 UI)
+  - 컴퓨터 시간 기준 정각 `00초` 정렬 스케줄러 적용 및 텔레그램 사진 캡션 초 단위 제거 (`yyyy-MM-dd HH:mm`)
+  - Variational 재인증 알림 고도화:
+    - 1분 주기 정밀 점검 및 단계 격상 시 즉시 알림
+    - 인증 시각 직접 수정(`DatePicker`), 만료 예정 일시 표시, 알림 ON/OFF 및 기록 초기화
+    - 텔레그램 인라인 버튼(`✅ 인증 완료`, `⏰ 1시간 뒤 알림`) 및 원격 명령어(`/auth`, `/status`, `/snooze`) 지원
+    - 야간 방해금지 시간대 설정 (긴급 단계 예외 옵션 포함)
+    - 화면 캡쳐 OCR 세션 만료 문구 자동 감지 및 만료 초과 시 주기 캡쳐 사진 캡션 경고 추가
+
+- v0.4.0 (2026-12-08)
   - Vision OCR 기반 연결 오류 배너(`Retrying Connection...` 계열) 감지 및 배너 중앙 자동 클릭 후 5초 대기 재캡쳐 전송 기능 추가
   - macOS 권한 상태(화면 녹화 / 손쉬운 사용) 실시간 확인 및 설정 가이드 화면 추가 (메뉴바 / 설정 화면 연동)
 
@@ -63,7 +73,7 @@ chmod +x build.sh
 ./build.sh
 ```
 
-빌드 완료 후 `ScreenWatcher-v0.4.0-arm64.zip` 파일이 생성됩니다.
+빌드 완료 후 `ScreenWatcher-v0.5.0-arm64.zip` 파일이 생성됩니다.
 
 ## 설치
 
@@ -93,7 +103,7 @@ chmod +x build.sh
 1. 메뉴바 아이콘 클릭 → 설정...
 2. **Bot Token** 입력 후 [테스트] 버튼으로 연결 확인
 3. **Chat ID** 입력
-4. **캡쳐 주기** 설정 (1분, 5분, 10분, 30분, 1시간, 또는 직접 입력)
+4. **캡쳐 주기** 설정 (1, 2, 3, 4, 5, 10, 20, 30분, 1시간, 또는 직접 입력)
 5. **운영 조건** 설정:
    - 시간대 제한: 특정 시간대에만 캡쳐
    - 요일 제한: 특정 요일에만 캡쳐
@@ -173,6 +183,13 @@ ScreenWatcher/
 | `sleepDisplayAfterCapture` | true | 전송 후 모니터 복원 |
 | `variationalNotificationSound` | true | Variational 알림음 켜기 |
 | `variationalLastAuthDate` | - | 마지막 Variational 인증 일시 |
+| `variationalReminderEnabled` | true | Variational 재인증 알림 ON/OFF |
+| `variationalRemoteControlEnabled` | true | 텔레그램 버튼 / 명령어 원격 제어 |
+| `detectSessionExpiredOnCapture` | true | 캡쳐 시 OCR 세션 만료 문구 감지 |
+| `variationalQuietHoursEnabled` | false | 야간 방해금지 시간대 사용 |
+| `variationalQuietStartHour` | 23 | 방해금지 시작 시 (0~23) |
+| `variationalQuietEndHour` | 8 | 방해금지 종료 시 (0~23) |
+| `variationalBypassQuietOnUrgent` | true | 긴급 단계 방해금지 무시 |
 | `autoClickErrorBanner` | true | 연결 오류 배너 감지 시 자동 클릭 후 5초 뒤 재캡쳐 |
 
 ### Keychain (보안 저장)
@@ -271,5 +288,5 @@ MIT
 
 ---
 
-**마지막 업데이트**: 2026-12-08 (v0.4.0)
+**마지막 업데이트**: 2026-12-08 (v0.5.0)
 

@@ -72,6 +72,10 @@ final class AppSettings: ObservableObject {
 
     // MARK: Variational 재인증
 
+    /// Variational 재인증 알림 기능 ON/OFF
+    @AppStorage("variationalReminderEnabled")
+    var variationalReminderEnabled: Bool = true
+
     /// Variational 마지막 인증 일시 (WalletAuthReminderService가 직접 UserDefaults에 저장)
     var lastVariationalAuthDate: Date? {
         get { UserDefaults.standard.object(forKey: "variationalLastAuthDate") as? Date }
@@ -80,6 +84,28 @@ final class AppSettings: ObservableObject {
     /// true = 알림음 켜짐 (disable_notification: false)
     @AppStorage("variationalNotificationSound")
     var variationalNotificationSound: Bool = true
+
+    /// 텔레그램 인라인 버튼 및 /auth, /status 원격 제어 사용 여부
+    @AppStorage("variationalRemoteControlEnabled")
+    var variationalRemoteControlEnabled: Bool = true
+
+    /// 화면 캡쳐 OCR로 지갑 세션 만료/재연결 문구 자동 감지
+    @AppStorage("detectSessionExpiredOnCapture")
+    var detectSessionExpiredOnCapture: Bool = true
+
+    /// 야간 방해금지 시간대 사용 여부
+    @AppStorage("variationalQuietHoursEnabled")
+    var variationalQuietHoursEnabled: Bool = false
+
+    @AppStorage("variationalQuietStartHour")
+    var variationalQuietStartHour: Int = 23
+
+    @AppStorage("variationalQuietEndHour")
+    var variationalQuietEndHour: Int = 8
+
+    /// 긴급 단계(3시간 전·만료 초과)는 야간 방해금지 무시
+    @AppStorage("variationalBypassQuietOnUrgent")
+    var variationalBypassQuietOnUrgent: Bool = true
 
     // MARK: 시스템
 
@@ -133,5 +159,18 @@ final class AppSettings: ObservableObject {
         let weekdayInt = cal.component(.weekday, from: now)
         guard let weekday = Weekday(rawValue: weekdayInt) else { return true }
         return activeDays.contains(weekday)
+    }
+
+    func isInVariationalQuietHours(now: Date = Date()) -> Bool {
+        guard variationalQuietHoursEnabled else { return false }
+        let hour = Calendar.current.component(.hour, from: now)
+        if variationalQuietStartHour == variationalQuietEndHour {
+            return false
+        } else if variationalQuietStartHour < variationalQuietEndHour {
+            return hour >= variationalQuietStartHour && hour < variationalQuietEndHour
+        } else {
+            // 자정 넘기는 경우 (예: 23시 ~ 08시)
+            return hour >= variationalQuietStartHour || hour < variationalQuietEndHour
+        }
     }
 }

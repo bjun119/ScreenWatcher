@@ -70,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         button.image = NSImage(systemSymbolName: imageName, accessibilityDescription: "ScreenWatcher")
         button.image?.isTemplate = true
+        button.title = isVariationalExpired() ? " ⚠️" : ""
 
         // 메뉴 구성
         let menu = NSMenu()
@@ -119,6 +120,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         walletItem.target = self
         menu.addItem(walletItem)
+
+        if let snoozeDate = UserDefaults.standard.object(forKey: "variationalSnoozeUntil") as? Date,
+           Date() < snoozeDate {
+            let clearSnoozeItem = NSMenuItem(
+                title: "알림 일시 중지 해제 (\(WalletAuthReminderService.formatTimeOnly(snoozeDate))까지)",
+                action: #selector(clearVariationalSnooze),
+                keyEquivalent: ""
+            )
+            clearSnoozeItem.target = self
+            menu.addItem(clearSnoozeItem)
+        }
 
         menu.addItem(.separator())
 
@@ -180,26 +192,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func clearVariationalSnooze() {
+        AppCoordinator.shared.clearVariationalSnooze()
+    }
+
     @objc private func sendNow() {
         Task { @MainActor in
             AppCoordinator.shared.sendNow()
         }
     }
 
+    private func isVariationalExpired() -> Bool {
+        guard AppSettings.shared.variationalReminderEnabled,
+              let lastAuth = UserDefaults.standard.object(forKey: "variationalLastAuthDate") as? Date else {
+            return false
+        }
+        return Date().timeIntervalSince(lastAuth) >= WalletAuthReminderService.authDurationSeconds
+    }
+
     private func variationalStatusText() -> String {
+        guard AppSettings.shared.variationalReminderEnabled else {
+            return "Variational 알림 비활성화"
+        }
         guard let lastAuth = UserDefaults.standard.object(forKey: "variationalLastAuthDate") as? Date else {
             return "인증 기록 없음"
         }
-        let elapsed = Date().timeIntervalSince(lastAuth)
+        let elapsed = max(0, Date().timeIntervalSince(lastAuth))
         let days = Int(elapsed / 86400)
         let hours = Int((elapsed.truncatingRemainder(dividingBy: 86400)) / 3600)
         let minutes = Int((elapsed.truncatingRemainder(dividingBy: 3600)) / 60)
 
         if elapsed >= 7 * 86400 {
-            return "만료 초과 (\(days)일 \(hours)시간 \(minutes)분 경과)"
+            return "🚨 만료 초과 (\(days)일 \(hours)시간 \(minutes)분 경과)"
         } else if elapsed >= 6 * 86400 {
             let remainHours = Int((7 * 86400 - elapsed) / 3600)
-            return "\(days)일 \(hours)시간 경과 (\(remainHours)h 후 만료)"
+            return "⚠️ \(days)일 \(hours)시간 경과 (\(remainHours)h 후 만료)"
         } else {
             let remainDays = 7 - days
             return "\(days)일 \(hours)시간 \(minutes)분 경과 (D-\(remainDays))"
