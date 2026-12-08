@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var statusItem: NSStatusItem?
     private var settingsWindowController: NSWindowController?
+    private var permissionGuideWindowController: NSWindowController?
     private var coordinatorObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -121,6 +122,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        // macOS 권한 확인 및 가이드
+        let permStatus = PermissionService.shared.checkStatus()
+        let permTitle = permStatus.allGranted
+            ? "macOS 권한 가이드... (모두 허용됨)"
+            : "⚠️ macOS 권한 설정 가이드..."
+        let permissionGuideItem = NSMenuItem(
+            title: permTitle,
+            action: #selector(openPermissionGuide),
+            keyEquivalent: "p"
+        )
+        permissionGuideItem.target = self
+        menu.addItem(permissionGuideItem)
+
         // 설정
         let settingsItem = NSMenuItem(
             title: "설정...",
@@ -190,6 +204,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let remainDays = 7 - days
             return "\(days)일 \(hours)시간 \(minutes)분 경과 (D-\(remainDays))"
         }
+    }
+
+    @objc private func openPermissionGuide() {
+        if let controller = permissionGuideWindowController {
+            controller.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 580),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "macOS 권한 설정 가이드"
+        window.contentView = NSHostingView(rootView: PermissionGuideView(onClose: { [weak window] in
+            window?.close()
+        }))
+        window.center()
+        window.isReleasedWhenClosed = false
+
+        let controller = NSWindowController(window: window)
+        permissionGuideWindowController = controller
+        controller.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc private func openSettings() {

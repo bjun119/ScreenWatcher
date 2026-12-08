@@ -95,6 +95,10 @@ final class AppSettings: ObservableObject {
     @AppStorage("sleepDisplayAfterCapture")
     var sleepDisplayAfterCapture: Bool = true
 
+    /// 캡쳐 시 연결 오류 배너("Retrying Connection...") 감지되면 중앙 클릭 후 5초 뒤 재캡쳐
+    @AppStorage("autoClickErrorBanner")
+    var autoClickErrorBanner: Bool = true
+
     // MARK: 검증
 
     var isTelegramConfigured: Bool {

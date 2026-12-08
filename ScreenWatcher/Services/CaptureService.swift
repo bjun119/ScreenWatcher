@@ -3,6 +3,14 @@ import ScreenCaptureKit
 import AppKit
 import os.log
 
+// MARK: - 캡쳐 결과 (이미지 + 디스플레이 좌표계)
+
+struct CapturedScreen: Sendable {
+    let cgImage: CGImage
+    let displayBounds: CGRect
+    let jpegData: Data
+}
+
 // MARK: - 화면 캡쳐 서비스 (ScreenCaptureKit)
 
 actor CaptureService {
@@ -17,6 +25,10 @@ actor CaptureService {
     // MARK: - 메인 디스플레이 캡쳐
 
     func captureMainDisplay() async throws -> Data {
+        try await captureMainDisplayWithMetadata().jpegData
+    }
+
+    func captureMainDisplayWithMetadata() async throws -> CapturedScreen {
         // 권한 확인
         guard await hasScreenCapturePermission() else {
             throw SendError.capturePermissionDenied
@@ -60,8 +72,10 @@ actor CaptureService {
             throw SendError.captureFailure(underlying: error)
         }
 
+        let displayBounds = CGDisplayBounds(display.displayID)
         let nsImage = NSImage(cgImage: cgImage, size: .zero)
-        return try compressToJPEG(nsImage)
+        let jpegData = try compressToJPEG(nsImage)
+        return CapturedScreen(cgImage: cgImage, displayBounds: displayBounds, jpegData: jpegData)
     }
 
     // MARK: - JPEG 압축 (최대 크기 보장)
@@ -99,7 +113,7 @@ actor CaptureService {
         // IOPMAssertionDeclareUserActivity는 잠자기 방지 API이므로 사용 불가
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        task.arguments = ["-u", "-t", "10"]
+        task.arguments = ["-u", "-t", "20"]
         try? task.run()
 
         didWakeDisplay = true

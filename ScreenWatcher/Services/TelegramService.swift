@@ -13,7 +13,7 @@ actor TelegramService {
 
     // MARK: - 사진 전송
 
-    func sendPhoto(_ imageData: Data) async throws {
+    func sendPhoto(_ imageData: Data, captionNote: String? = nil) async throws {
         let settings = AppSettings.shared
         guard let token = KeychainHelper.shared.readToken(), !token.isEmpty else {
             throw SendError.tokenNotConfigured
@@ -34,7 +34,12 @@ actor TelegramService {
         let boundary = "ScreenWatcher-\(UUID().uuidString)"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
-        let caption = formatCaption()
+        let baseCaption = formatCaption()
+        let caption = if let note = captionNote, !note.isEmpty {
+            "\(baseCaption)\n\(note)"
+        } else {
+            baseCaption
+        }
         request.httpBody = buildMultipartBody(
             imageData: imageData,
             chatId: settings.chatId,

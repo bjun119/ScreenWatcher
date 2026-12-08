@@ -104,8 +104,33 @@ final class AppCoordinator: ObservableObject {
         updateMenuBarIcon()
 
         do {
-            let imageData = try await CaptureService.shared.captureMainDisplay()
-            try await TelegramService.shared.sendPhoto(imageData)
+            let captured = try await CaptureService.shared.captureMainDisplayWithMetadata()
+            var imageDataToSend = captured.jpegData
+            var captionNote: String? = nil
+
+            if AppSettings.shared.autoClickErrorBanner,
+               let detection = await ErrorBannerService.shared.detectErrorBanner(in: captured.cgImage) {
+                logger.info("연결 오류 배너 감지: \(detection.matchedTexts.joined(separator: " | "))")
+
+                if ErrorBannerService.shared.hasAccessibilityPermission() {
+                    let clicked = await ErrorBannerService.shared.click(
+                        normalizedPoint: detection.normalizedCenter,
+                        in: captured.displayBounds
+                    )
+                    if clicked {
+                        logger.info("배너 중앙 클릭 완료 — 5초 대기 후 재캡쳐")
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        let recaptured = try await CaptureService.shared.captureMainDisplayWithMetadata()
+                        imageDataToSend = recaptured.jpegData
+                        captionNote = "🔄 연결 오류 배너 감지 → 자동 클릭 후 재캡쳐"
+                    }
+                } else {
+                    logger.warning("손쉬운 사용 권한이 없어 오류 배너 자동 클릭을 건너뜁니다.")
+                    captionNote = "⚠️ 연결 오류 배너 감지 (손쉬운 사용 권한 필요)"
+                }
+            }
+
+            try await TelegramService.shared.sendPhoto(imageDataToSend, captionNote: captionNote)
             lastResult = .success(sentAt: Date())
             logger.info("전송 성공")
         } catch let error as SendError {

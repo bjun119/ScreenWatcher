@@ -10,9 +10,11 @@ struct SettingsView: View {
     @State private var tokenInput: String = ""
     @State private var showToken: Bool = false
     @State private var showBotGuide: Bool = false
+    @State private var showPermissionGuide: Bool = false
     @State private var showSavedConfirmation: Bool = false
     @State private var showAuthConfirmation: Bool = false
     @State private var now: Date = Date()
+    @State private var permissionStatus: PermissionStatus = PermissionService.shared.checkStatus()
 
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -28,6 +30,8 @@ struct SettingsView: View {
                     Divider()
                     filterSection
                     Divider()
+                    permissionSection
+                    Divider()
                     systemSection
                 }
                 .padding(20)
@@ -39,6 +43,11 @@ struct SettingsView: View {
             HStack {
                 Button("봇 만들기 가이드") {
                     showBotGuide = true
+                }
+                .buttonStyle(.link)
+
+                Button("권한 설정 가이드") {
+                    showPermissionGuide = true
                 }
                 .buttonStyle(.link)
 
@@ -67,12 +76,17 @@ struct SettingsView: View {
         .frame(width: 480)
         .onAppear {
             tokenInput = KeychainHelper.shared.readToken() ?? ""
+            permissionStatus = PermissionService.shared.checkStatus()
         }
         .onReceive(timer) { date in
             now = date
+            permissionStatus = PermissionService.shared.checkStatus()
         }
         .sheet(isPresented: $showBotGuide) {
             BotGuideView()
+        }
+        .sheet(isPresented: $showPermissionGuide) {
+            PermissionGuideView()
         }
     }
 
@@ -311,6 +325,75 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - macOS 권한 상태 섹션
+
+    private var permissionSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("macOS 권한 상태", systemImage: "lock.shield.fill")
+                    .font(.headline)
+
+                Spacer()
+
+                Button("권한 설정 가이드") {
+                    showPermissionGuide = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            HStack(spacing: 12) {
+                permissionStatusRow(
+                    title: "화면 녹화",
+                    isGranted: permissionStatus.screenCapture,
+                    action: { PermissionService.shared.requestScreenCapturePermission() }
+                )
+
+                Divider()
+                    .frame(height: 24)
+
+                permissionStatusRow(
+                    title: "손쉬운 사용",
+                    isGranted: permissionStatus.accessibility,
+                    action: { PermissionService.shared.requestAccessibilityPermission() }
+                )
+            }
+            .padding(10)
+            .background(Color(NSColor.controlBackgroundColor))
+            .cornerRadius(6)
+        }
+    }
+
+    private func permissionStatusRow(
+        title: String,
+        isGranted: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: isGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundColor(isGranted ? .green : .orange)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.caption.bold())
+                Text(isGranted ? "허용됨" : "허용 필요")
+                    .font(.caption2)
+                    .foregroundColor(isGranted ? .green : .orange)
+            }
+
+            Spacer(minLength: 4)
+
+            if !isGranted {
+                Button("설정") {
+                    action()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     // MARK: - 시스템 섹션
 
     private var systemSection: some View {
@@ -327,6 +410,31 @@ struct SettingsView: View {
 
             Toggle("전송 후 모니터 잠자기 복원", isOn: $settings.sleepDisplayAfterCapture)
                 .disabled(!settings.wakeDisplayBeforeCapture)
+
+            Divider()
+                .padding(.vertical, 4)
+
+            Toggle("연결 오류 배너 자동 클릭", isOn: $settings.autoClickErrorBanner)
+
+            Text("캡쳐 시 \"Retrying Connection...\" 오류 배너가 감지되면 배너 중앙을 클릭하고 5초 뒤 다시 캡쳐해 전송합니다.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            if settings.autoClickErrorBanner && !permissionStatus.accessibility {
+                HStack(spacing: 8) {
+                    Label("자동 클릭을 위해 손쉬운 사용 권한이 필요합니다.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+
+                    Spacer()
+
+                    Button("가이드 보기") {
+                        showPermissionGuide = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
         }
     }
 
