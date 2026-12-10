@@ -5,12 +5,30 @@ import AppKit
 import ApplicationServices
 import os.log
 
-// MARK: - 화면 OCR 분석 결과 (오류 배너 + 세션 만료)
+// MARK: - 화면 OCR 분석 결과 (오류 배너 + 알림 팝업 + 세션 만료)
 
 struct ErrorBannerDetection: Sendable {
     /// Vision 정규화 좌표계 (0.0~1.0, 좌하단 원점) 기준 배너 중앙 좌표
     let normalizedCenter: CGPoint
     /// 감지된 텍스트 목록 (로깅용)
+    let matchedTexts: [String]
+}
+
+enum NotificationPopupKind: String, Sendable {
+    /// 파란색 Connected / Realtime connection has been established. 팝업
+    case blue
+    /// 녹색 Order Completed 팝업
+    case green
+}
+
+struct NotificationPopupDetection: Sendable {
+    let kind: NotificationPopupKind
+    /// Vision 정규화 좌표계 (0.0~1.0, 좌하단 원점) 기준 팝업 영역
+    let normalizedBounds: CGRect
+    /// 클릭 대상 중앙 좌표 (Vision 정규화 좌표계)
+    var normalizedCenter: CGPoint {
+        CGPoint(x: normalizedBounds.midX, y: normalizedBounds.midY)
+    }
     let matchedTexts: [String]
 }
 
@@ -21,6 +39,7 @@ struct SessionExpiredDetection: Sendable {
 
 struct ScreenAnalysisResult: Sendable {
     let errorBanner: ErrorBannerDetection?
+    let notificationPopups: [NotificationPopupDetection]
     let sessionExpired: SessionExpiredDetection?
 }
 
@@ -40,8 +59,37 @@ final class ErrorBannerService: Sendable {
         case tryReloading
     }
 
+    /// 파란색/녹색 토스트 알림 팝업 시그니처 종류
+    private enum PopupSignature: Hashable {
+        case blueConnectedTitle
+        case blueRealtimeEstablished
+        case greenOrderCompleted
+        case greenOrderTradeLine
+
+        var kind: NotificationPopupKind {
+            switch self {
+            case .blueConnectedTitle, .blueRealtimeEstablished:
+                return .blue
+            case .greenOrderCompleted, .greenOrderTradeLine:
+                return .green
+            }
+        }
+    }
+
+    private enum ToastBackgroundColor {
+        case red
+        case blue
+        case green
+    }
+
     private struct MatchedObservation {
         let signature: Signature
+        let boundingBox: CGRect
+        let text: String
+    }
+
+    private struct MatchedPopupObservation {
+        let signature: PopupSignature
         let boundingBox: CGRect
         let text: String
     }
@@ -66,32 +114,49 @@ final class ErrorBannerService: Sendable {
         }
     }
 
-    // MARK: - 화면 통합 분석 (Vision OCR 1회 실행으로 오류 배너 + 세션 만료 동시 감지)
+    // MARK: - 화면 통합 분석 (Vision OCR 1회 실행으로 오류 배너 + 알림 팝업 + 세션 만료 동시 감지)
 
     func analyzeScreen(
         in cgImage: CGImage,
         detectErrorBanner: Bool,
+        detectNotificationPopups: Bool = false,
         detectSessionExpired: Bool
     ) async -> ScreenAnalysisResult {
-        guard detectErrorBanner || detectSessionExpired else {
-            return ScreenAnalysisResult(errorBanner: nil, sessionExpired: nil)
+        guard detectErrorBanner || detectNotificationPopups || detectSessionExpired else {
+            return ScreenAnalysisResult(errorBanner: nil, notificationPopups: [], sessionExpired: nil)
         }
         return await Task.detached(priority: .userInitiated) { [self] in
             self.analyzeScreenSync(
                 in: cgImage,
                 detectErrorBanner: detectErrorBanner,
+                detectNotificationPopups: detectNotificationPopups,
                 detectSessionExpired: detectSessionExpired
             )
         }.value
     }
 
     func detectErrorBanner(in cgImage: CGImage) async -> ErrorBannerDetection? {
-        await analyzeScreen(in: cgImage, detectErrorBanner: true, detectSessionExpired: false).errorBanner
+        await analyzeScreen(
+            in: cgImage,
+            detectErrorBanner: true,
+            detectNotificationPopups: false,
+            detectSessionExpired: false
+        ).errorBanner
+    }
+
+    func detectNotificationPopups(in cgImage: CGImage) async -> [NotificationPopupDetection] {
+        await analyzeScreen(
+            in: cgImage,
+            detectErrorBanner: false,
+            detectNotificationPopups: true,
+            detectSessionExpired: false
+        ).notificationPopups
     }
 
     private func analyzeScreenSync(
         in cgImage: CGImage,
         detectErrorBanner: Bool,
+        detectNotificationPopups: Bool,
         detectSessionExpired: Bool
     ) -> ScreenAnalysisResult {
         let request = VNRecognizeTextRequest()
@@ -106,22 +171,26 @@ final class ErrorBannerService: Sendable {
             try handler.perform([request])
         } catch {
             logger.error("Vision OCR 실행 실패: \(error.localizedDescription)")
-            return ScreenAnalysisResult(errorBanner: nil, sessionExpired: nil)
+            return ScreenAnalysisResult(errorBanner: nil, notificationPopups: [], sessionExpired: nil)
         }
 
         guard let observations = request.results, !observations.isEmpty else {
-            return ScreenAnalysisResult(errorBanner: nil, sessionExpired: nil)
+            return ScreenAnalysisResult(errorBanner: nil, notificationPopups: [], sessionExpired: nil)
         }
 
         let bannerResult = detectErrorBanner
             ? findErrorBanner(in: cgImage, observations: observations)
             : nil
+        let popupResults = detectNotificationPopups
+            ? findNotificationPopups(in: cgImage, observations: observations)
+            : []
         let sessionResult = detectSessionExpired
             ? findSessionExpired(in: observations)
             : nil
 
         return ScreenAnalysisResult(
             errorBanner: bannerResult,
+            notificationPopups: popupResults,
             sessionExpired: sessionResult
         )
     }
@@ -156,7 +225,7 @@ final class ErrorBannerService: Sendable {
         for cluster in clusters {
             let uniqueSignatures = Set(cluster.map(\.signature))
             let unionBox = cluster.reduce(cluster[0].boundingBox) { $0.union($1.boundingBox) }
-            let hasRedBannerBg = hasErrorBannerBackground(in: cgImage, normalizedBox: unionBox)
+            let hasRedBannerBg = hasToastBackground(in: cgImage, normalizedBox: unionBox, color: .red)
 
             let isValid: Bool
             if uniqueSignatures.count >= 2 {
@@ -190,6 +259,141 @@ final class ErrorBannerService: Sendable {
             normalizedCenter: center,
             matchedTexts: texts
         )
+    }
+
+    // MARK: - 파란색(Connected) · 녹색(Order Completed) 알림 팝업 감지
+
+    private func findNotificationPopups(
+        in cgImage: CGImage,
+        observations: [VNRecognizedTextObservation]
+    ) -> [NotificationPopupDetection] {
+        var matches: [MatchedPopupObservation] = []
+        for observation in observations {
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            let rawText = candidate.string
+            guard let signature = matchPopupSignature(for: rawText) else { continue }
+
+            matches.append(MatchedPopupObservation(
+                signature: signature,
+                boundingBox: observation.boundingBox,
+                text: rawText
+            ))
+        }
+
+        guard !matches.isEmpty else { return [] }
+
+        // 같은 색상 종류(blue / green)이면서 공간적으로 인접한 줄끼리 클러스터링
+        let clusters = clusterPopupMatches(matches)
+        var detected: [NotificationPopupDetection] = []
+
+        for cluster in clusters {
+            guard let kind = cluster.first?.signature.kind else { continue }
+            let uniqueSignatures = Set(cluster.map(\.signature))
+            let unionBox = cluster.reduce(cluster[0].boundingBox) { $0.union($1.boundingBox) }
+            let targetColor: ToastBackgroundColor = (kind == .blue) ? .blue : .green
+            let hasMatchingBg = hasToastBackground(in: cgImage, normalizedBox: unionBox, color: targetColor)
+
+            let isValid: Bool
+            if uniqueSignatures.count >= 2 && hasMatchingBg {
+                isValid = true
+            } else if uniqueSignatures.count >= 2 {
+                // 텍스트 2종(예: Connected + Realtime connection...)이 함께 모여 있으면 색상 변동에도 인정
+                isValid = true
+            } else if hasMatchingBg {
+                // 단일 줄이라도 명확한 파란색/녹색 팝업 배경이 확인되면 인정
+                isValid = true
+            } else {
+                isValid = false
+            }
+
+            guard isValid else { continue }
+
+            detected.append(NotificationPopupDetection(
+                kind: kind,
+                normalizedBounds: unionBox,
+                matchedTexts: cluster.map(\.text)
+            ))
+        }
+
+        // 화면 상단 팝업이 먼저 오도록 정렬 (Vision Y는 클수록 위)
+        detected.sort { $0.normalizedBounds.midY > $1.normalizedBounds.midY }
+
+        if !detected.isEmpty {
+            let summary = detected.map { "\($0.kind.rawValue): \($0.matchedTexts.joined(separator: " / "))" }
+            logger.debug("알림 팝업 감지 (\(detected.count)개): \(summary.joined(separator: " || "))")
+        }
+
+        return detected
+    }
+
+    private func matchPopupSignature(for rawText: String) -> PopupSignature? {
+        let normalized = rawText
+            .lowercased()
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 파란색 팝업: "Connected" / "Realtime connection has been established."
+        if normalized.contains("realtime connection") ||
+            normalized.contains("connection has been established") {
+            return .blueRealtimeEstablished
+        }
+        if normalized == "connected" ||
+            (normalized.hasPrefix("connected") && !normalized.contains("disconnected")) {
+            return .blueConnectedTitle
+        }
+
+        // 녹색 팝업: "Order Completed" / "Bought ... PERP @" / "Sold ... PERP @"
+        if normalized.contains("order completed") ||
+            normalized.contains("order filled") {
+            return .greenOrderCompleted
+        }
+        if (normalized.contains("bought") || normalized.contains("sold")) &&
+            (normalized.contains("perp") || normalized.contains("@")) {
+            return .greenOrderTradeLine
+        }
+
+        return nil
+    }
+
+    private func clusterPopupMatches(_ matches: [MatchedPopupObservation]) -> [[MatchedPopupObservation]] {
+        var visited = Array(repeating: false, count: matches.count)
+        var clusters: [[MatchedPopupObservation]] = []
+
+        for i in matches.indices where !visited[i] {
+            var queue = [i]
+            visited[i] = true
+            var cluster: [MatchedPopupObservation] = []
+
+            while !queue.isEmpty {
+                let current = queue.removeFirst()
+                cluster.append(matches[current])
+                let itemA = matches[current]
+
+                for j in matches.indices where !visited[j] {
+                    let itemB = matches[j]
+                    guard itemA.signature.kind == itemB.signature.kind else { continue }
+                    if areInSameToastPopup(itemA.boundingBox, itemB.boundingBox) {
+                        visited[j] = true
+                        queue.append(j)
+                    }
+                }
+            }
+            clusters.append(cluster)
+        }
+
+        return clusters
+    }
+
+    private func areInSameToastPopup(_ a: CGRect, _ b: CGRect) -> Bool {
+        let lineHeight = max(a.height, b.height)
+        let verticalGap = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
+        // 인접한 별도 녹색 토스트 카드끼리 합쳐지지 않도록 한 카드 내 줄 간격(약 2.2배) 이내만 결합
+        let verticalTolerance = max(lineHeight * 2.2, 0.03)
+
+        let horizontalMargin = max(a.width, b.width) * 0.25 + 0.04
+        let horizontallyAligned = (a.minX <= b.maxX + horizontalMargin) && (b.minX <= a.maxX + horizontalMargin)
+
+        return verticalGap <= verticalTolerance && horizontallyAligned
     }
 
     // MARK: - 지갑 세션 만료 / 재인증 화면 감지
@@ -300,9 +504,13 @@ final class ErrorBannerService: Sendable {
         return verticalGap <= verticalTolerance && horizontallyAligned
     }
 
-    // MARK: - 붉은 오류 배너 배경색 검증 (단일 줄 매칭 시 오탐 방지)
+    // MARK: - 토스트 배너 배경색 검증 (빨강 / 파랑 / 녹색)
 
-    private func hasErrorBannerBackground(in cgImage: CGImage, normalizedBox: CGRect) -> Bool {
+    private func hasToastBackground(
+        in cgImage: CGImage,
+        normalizedBox: CGRect,
+        color: ToastBackgroundColor
+    ) -> Bool {
         let imgWidth = CGFloat(cgImage.width)
         let imgHeight = CGFloat(cgImage.height)
 
@@ -341,7 +549,7 @@ final class ErrorBannerService: Sendable {
 
         ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
 
-        var redBannerPixels = 0
+        var matchedPixels = 0
         let totalPixels = sampleW * sampleH
 
         for idx in 0..<totalPixels {
@@ -350,17 +558,64 @@ final class ErrorBannerService: Sendable {
             let g = Int(pixels[offset + 1])
             let b = Int(pixels[offset + 2])
 
-            // 어두운 적갈색/빨강 오류 배너 배경 판별
-            if r >= 45 && r > Int(Double(g) * 1.45) && r > Int(Double(b) * 1.45) {
-                redBannerPixels += 1
+            let isMatch: Bool
+            switch color {
+            case .red:
+                // 어두운 적갈색/빨강 오류 배너 배경 판별
+                isMatch = r >= 45 && r > Int(Double(g) * 1.45) && r > Int(Double(b) * 1.45)
+            case .blue:
+                // 어두운 남색/파란색 Connected 알림 배너 배경 판별
+                isMatch = b >= 50 && b > Int(Double(r) * 1.45) && b > Int(Double(g) * 1.15)
+            case .green:
+                // 어두운 녹색 Order Completed 알림 배너 배경 판별
+                isMatch = g >= 35 && g > Int(Double(r) * 1.35) && g > Int(Double(b) * 1.35)
+            }
+
+            if isMatch {
+                matchedPixels += 1
             }
         }
 
-        let ratio = Double(redBannerPixels) / Double(totalPixels)
+        let ratio = Double(matchedPixels) / Double(totalPixels)
         return ratio >= 0.15
     }
 
-    // MARK: - 배너 중앙 마우스 클릭
+    // MARK: - 배너 중앙 마우스 클릭 & 포인터 이동
+
+    func screenPoint(for normalizedPoint: CGPoint, in displayBounds: CGRect) -> CGPoint {
+        CGPoint(
+            x: displayBounds.origin.x + normalizedPoint.x * displayBounds.width,
+            y: displayBounds.origin.y + (1.0 - normalizedPoint.y) * displayBounds.height
+        )
+    }
+
+    func movePointer(to screenPoint: CGPoint) {
+        guard hasAccessibilityPermission() else { return }
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let moveEvent = CGEvent(
+                mouseEventSource: source,
+                mouseType: .mouseMoved,
+                mouseCursorPosition: screenPoint,
+                mouseButton: .left
+              )
+        else { return }
+        moveEvent.post(tap: .cghidEventTap)
+    }
+
+    /// 감지된 팝업 바깥의 안전한 기준 화면 좌표 계산 (포인터 이동용)
+    func safeOutsideAnchorPoint(
+        avoiding popups: [NotificationPopupDetection],
+        in displayBounds: CGRect
+    ) -> CGPoint {
+        guard let first = popups.first else {
+            return CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+        }
+        let unionBox = popups.dropFirst().reduce(first.normalizedBounds) { $0.union($1.normalizedBounds) }
+        // 팝업이 화면 오른쪽에 있으면 왼쪽 25% 지점, 왼쪽에 있으면 오른쪽 75% 지점으로 이동
+        let anchorNormX: CGFloat = unionBox.midX >= 0.5 ? 0.25 : 0.75
+        let anchorNormY: CGFloat = 0.5
+        return screenPoint(for: CGPoint(x: anchorNormX, y: anchorNormY), in: displayBounds)
+    }
 
     func click(normalizedPoint: CGPoint, in displayBounds: CGRect) async -> Bool {
         guard hasAccessibilityPermission() else {

@@ -29,6 +29,13 @@ actor CaptureService {
     }
 
     func captureMainDisplayWithMetadata() async throws -> CapturedScreen {
+        let raw = try await captureMainDisplayImageOnly()
+        let jpegData = try encodeToJPEG(raw.cgImage)
+        return CapturedScreen(cgImage: raw.cgImage, displayBounds: raw.displayBounds, jpegData: jpegData)
+    }
+
+    /// JPEG 압축을 생략한 경량 CGImage 캡쳐 (팝업 소멸 폴링용)
+    func captureMainDisplayImageOnly() async throws -> (cgImage: CGImage, displayBounds: CGRect) {
         // 권한 확인
         guard await hasScreenCapturePermission() else {
             throw SendError.capturePermissionDenied
@@ -73,9 +80,12 @@ actor CaptureService {
         }
 
         let displayBounds = CGDisplayBounds(display.displayID)
+        return (cgImage: cgImage, displayBounds: displayBounds)
+    }
+
+    func encodeToJPEG(_ cgImage: CGImage) throws -> Data {
         let nsImage = NSImage(cgImage: cgImage, size: .zero)
-        let jpegData = try compressToJPEG(nsImage)
-        return CapturedScreen(cgImage: cgImage, displayBounds: displayBounds, jpegData: jpegData)
+        return try compressToJPEG(nsImage)
     }
 
     // MARK: - JPEG 압축 (최대 크기 보장)
@@ -113,7 +123,7 @@ actor CaptureService {
         // IOPMAssertionDeclareUserActivity는 잠자기 방지 API이므로 사용 불가
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        task.arguments = ["-u", "-t", "20"]
+        task.arguments = ["-u", "-t", "35"]
         try? task.run()
 
         didWakeDisplay = true

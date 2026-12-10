@@ -562,9 +562,15 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
 
-            if settings.autoClickErrorBanner && !permissionStatus.accessibility {
+            Toggle("알림 팝업(녹색·파란색) 자동 해제 후 캡쳐", isOn: $settings.dismissNotificationPopupsBeforeCapture)
+
+            Text("캡쳐 시 Connected(파란색)·Order Completed(녹색) 팝업이 떠 있으면 1회 클릭 후 사라질 때까지 포인터를 움직인 뒤 캡쳐합니다.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            if (settings.autoClickErrorBanner || settings.dismissNotificationPopupsBeforeCapture) && !permissionStatus.accessibility {
                 HStack(spacing: 8) {
-                    Label("자동 클릭을 위해 손쉬운 사용 권한이 필요합니다.", systemImage: "exclamationmark.triangle.fill")
+                    Label("자동 클릭·포인터 이동을 위해 손쉬운 사용 권한이 필요합니다.", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundColor(.orange)
 

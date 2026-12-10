@@ -17,7 +17,10 @@ macOS 메뉴바 앱 — 주기적으로 화면을 캡쳐해 Telegram으로 자�
 
 ## 버전
 
-- **최신**: v0.5.0 (2026-12-08)
+- **최신**: v0.5.1 (2026-12-10)
+  - 캡쳐 시 녹색(`Order Completed`)·파란색(`Connected`) 알림 팝업 감지 → 1회 클릭 후 사라질 때까지 포인터 이동 → 최종 화면 캡쳐 전송 기능 추가
+
+- v0.5.0 (2026-12-08)
   - 캡쳐 주기 프리셋 확장 (`2분, 3분, 4분, 20분` 추가, 5×2 그리드 UI)
   - 컴퓨터 시간 기준 정각 `00초` 정렬 스케줄러 적용 및 텔레그램 사진 캡션 초 단위 제거 (`yyyy-MM-dd HH:mm`)
   - Variational 재인증 알림 고도화:
@@ -73,7 +76,7 @@ chmod +x build.sh
 ./build.sh
 ```
 
-빌드 완료 후 `ScreenWatcher-v0.5.0-arm64.zip` 파일이 생성됩니다.
+빌드 완료 후 `ScreenWatcher-v0.5.1-arm64.zip` 파일이 생성됩니다.
 
 ## 설치
 
@@ -191,6 +194,7 @@ ScreenWatcher/
 | `variationalQuietEndHour` | 8 | 방해금지 종료 시 (0~23) |
 | `variationalBypassQuietOnUrgent` | true | 긴급 단계 방해금지 무시 |
 | `autoClickErrorBanner` | true | 연결 오류 배너 감지 시 자동 클릭 후 5초 뒤 재캡쳐 |
+| `dismissNotificationPopupsBeforeCapture` | true | 녹색·파란색 알림 팝업 감지 시 클릭 후 소멸까지 포인터 이동 후 캡쳐 |
 
 ### Keychain (보안 저장)
 
@@ -288,5 +292,5 @@ MIT
 
 ---
 
-**마지막 업데이트**: 2026-12-08 (v0.5.0)
+**마지막 업데이트**: 2026-12-10 (v0.5.1)
 

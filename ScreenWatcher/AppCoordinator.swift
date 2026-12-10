@@ -128,35 +128,48 @@ final class AppCoordinator: ObservableObject {
 
         do {
             let captured = try await CaptureService.shared.captureMainDisplayWithMetadata()
+            var latestImage = captured.cgImage
+            var latestBounds = captured.displayBounds
             var imageDataToSend = captured.jpegData
             var captionNotes: [String] = []
 
             let settings = AppSettings.shared
             let shouldDetectBanner = settings.autoClickErrorBanner
+            let shouldDismissPopups = settings.dismissNotificationPopupsBeforeCapture
             let shouldDetectSession = settings.variationalReminderEnabled && settings.detectSessionExpiredOnCapture
 
-            if shouldDetectBanner || shouldDetectSession {
+            if shouldDetectBanner || shouldDismissPopups || shouldDetectSession {
                 let analysis = await ErrorBannerService.shared.analyzeScreen(
-                    in: captured.cgImage,
+                    in: latestImage,
                     detectErrorBanner: shouldDetectBanner,
+                    detectNotificationPopups: shouldDismissPopups,
                     detectSessionExpired: shouldDetectSession
                 )
 
-                // 1) 연결 오류 배너 감지 → 배너 중앙 클릭 → 5초 대기 후 재캡쳐
+                var popupsToDismiss = analysis.notificationPopups
+
+                // 1) 빨간색 연결 오류 배너 감지 → 배너 중앙 클릭 → 5초 대기 후 재캡쳐
                 if let detection = analysis.errorBanner {
                     logger.info("연결 오류 배너 감지: \(detection.matchedTexts.joined(separator: " | "))")
 
                     if ErrorBannerService.shared.hasAccessibilityPermission() {
                         let clicked = await ErrorBannerService.shared.click(
                             normalizedPoint: detection.normalizedCenter,
-                            in: captured.displayBounds
+                            in: latestBounds
                         )
                         if clicked {
                             logger.info("배너 중앙 클릭 완료 — 5초 대기 후 재캡쳐")
                             try? await Task.sleep(nanoseconds: 5_000_000_000)
                             let recaptured = try await CaptureService.shared.captureMainDisplayWithMetadata()
+                            latestImage = recaptured.cgImage
+                            latestBounds = recaptured.displayBounds
                             imageDataToSend = recaptured.jpegData
                             captionNotes.append("🔄 연결 오류 배너 감지 → 자동 클릭 후 재캡쳐")
+
+                            // 재캡쳐 직후 새로 뜬 녹색/파란색 알림 팝업 여부 재확인
+                            if shouldDismissPopups {
+                                popupsToDismiss = await ErrorBannerService.shared.detectNotificationPopups(in: latestImage)
+                            }
                         }
                     } else {
                         logger.warning("손쉬운 사용 권한이 없어 오류 배너 자동 클릭을 건너뜁니다.")
@@ -164,7 +177,18 @@ final class AppCoordinator: ObservableObject {
                     }
                 }
 
-                // 2) OCR로 실제 세션 만료 / 지갑 재연결 문구 감지
+                // 2) 녹색/파란색 알림 팝업 감지 → 1회 클릭 후 없어질 때까지 포인터 이동 → 최종 캡쳐
+                if shouldDismissPopups && !popupsToDismiss.isEmpty {
+                    let dismissedData = try await dismissNotificationPopupsAndRecapture(
+                        initialPopups: popupsToDismiss,
+                        displayBounds: latestBounds
+                    )
+                    if let finalJPEG = dismissedData {
+                        imageDataToSend = finalJPEG
+                    }
+                }
+
+                // 3) OCR로 실제 세션 만료 / 지갑 재연결 문구 감지
                 if let sessionExpired = analysis.sessionExpired {
                     captionNotes.append("🚨 화면에서 지갑 세션 만료 감지")
                     await WalletAuthReminderService.shared.notifySessionExpiredDetected(
@@ -173,7 +197,7 @@ final class AppCoordinator: ObservableObject {
                 }
             }
 
-            // 3) Variational 지갑 인증 만료 초과 시 주기 캡쳐 메시지에 경고 문구 추가
+            // 4) Variational 지갑 인증 만료 초과 시 주기 캡쳐 메시지에 경고 문구 추가
             if let expiredWarning = await WalletAuthReminderService.shared.expiredCaptionWarning() {
                 captionNotes.append(expiredWarning)
             }
@@ -199,6 +223,72 @@ final class AppCoordinator: ObservableObject {
         }
 
         updateMenuBarIcon()
+    }
+
+    // MARK: - 녹색/파란색 알림 팝업 1회 클릭 후 소멸까지 포인터 이동 + 재캡쳐
+
+    private func dismissNotificationPopupsAndRecapture(
+        initialPopups: [NotificationPopupDetection],
+        displayBounds: CGRect
+    ) async throws -> Data? {
+        guard let firstPopup = initialPopups.first else { return nil }
+        guard ErrorBannerService.shared.hasAccessibilityPermission() else {
+            logger.warning("손쉬운 사용 권한이 없어 알림 팝업 자동 해제를 건너뜁니다.")
+            return nil
+        }
+
+        let kinds = initialPopups.map(\.kind.rawValue).joined(separator: ",")
+        logger.info("알림 팝업 감지 (\(initialPopups.count)개: \(kinds)) — 1회 클릭 후 사라질 때까지 포인터 이동")
+
+        let clicked = await ErrorBannerService.shared.click(
+            normalizedPoint: firstPopup.normalizedCenter,
+            in: displayBounds
+        )
+        guard clicked else { return nil }
+
+        // 팝업 바깥의 안전한 기준점으로 포인터 이동
+        let anchor = ErrorBannerService.shared.safeOutsideAnchorPoint(
+            avoiding: initialPopups,
+            in: displayBounds
+        )
+        let offsets: [CGPoint] = [
+            CGPoint(x: 45, y: 0),
+            CGPoint(x: 0, y: 30),
+            CGPoint(x: -45, y: 0),
+            CGPoint(x: 0, y: -30)
+        ]
+
+        let deadline = Date().addingTimeInterval(20)
+        var latestCGImage: CGImage?
+
+        while Date() < deadline {
+            // 1.2초 동안 팝업 바깥 영역에서 포인터를 부드럽게 4회 이동
+            for offset in offsets {
+                let target = CGPoint(
+                    x: min(max(displayBounds.minX + 10, anchor.x + offset.x), displayBounds.maxX - 10),
+                    y: min(max(displayBounds.minY + 10, anchor.y + offset.y), displayBounds.maxY - 10)
+                )
+                ErrorBannerService.shared.movePointer(to: target)
+                try? await Task.sleep(nanoseconds: 300_000_000)  // 0.3초
+            }
+
+            let check = try await CaptureService.shared.captureMainDisplayImageOnly()
+            latestCGImage = check.cgImage
+            let remaining = await ErrorBannerService.shared.detectNotificationPopups(in: check.cgImage)
+
+            if remaining.isEmpty {
+                logger.info("녹색/파란색 알림 팝업 소멸 확인 — 최종 화면 캡쳐")
+                try? await Task.sleep(nanoseconds: 300_000_000)  // 페이드아웃 마무리 0.3초
+                let finalShot = try await CaptureService.shared.captureMainDisplayImageOnly()
+                return try await CaptureService.shared.encodeToJPEG(finalShot.cgImage)
+            }
+        }
+
+        logger.warning("알림 팝업 소멸 대기 타임아웃(20초) — 현재 화면으로 캡쳐 진행")
+        if let cgImage = latestCGImage {
+            return try await CaptureService.shared.encodeToJPEG(cgImage)
+        }
+        return nil
     }
 
     // MARK: - 연결 테스트

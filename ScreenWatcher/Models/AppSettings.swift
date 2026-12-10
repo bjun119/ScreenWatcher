@@ -125,6 +125,10 @@ final class AppSettings: ObservableObject {
     @AppStorage("autoClickErrorBanner")
     var autoClickErrorBanner: Bool = true
 
+    /// 캡쳐 시 녹색/파란색 알림 팝업 감지되면 1회 클릭 후 없어질 때까지 포인터 이동 후 캡쳐
+    @AppStorage("dismissNotificationPopupsBeforeCapture")
+    var dismissNotificationPopupsBeforeCapture: Bool = true
+
     // MARK: 검증
 
     var isTelegramConfigured: Bool {
