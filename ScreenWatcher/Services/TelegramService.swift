@@ -22,10 +22,28 @@ struct TelegramUpdate: Sendable {
 actor TelegramService {
 
     static let shared = TelegramService()
-    private init() {}
 
     private let logger = Logger(subsystem: "com.screenwatcher.app", category: "Telegram")
     private let baseURL = "https://api.telegram.org"
+
+    /// 사진·메시지 전송 전용 세션 (리소스 타임아웃 30초, 네트워크 단절 시 즉시 실패)
+    private let sendSession: URLSession
+    /// getUpdates 롱폴링 전용 세션 (전송 커넥션 풀과 완전 분리)
+    private let pollingSession: URLSession
+
+    private init() {
+        let sendConfig = URLSessionConfiguration.ephemeral
+        sendConfig.timeoutIntervalForRequest = 20
+        sendConfig.timeoutIntervalForResource = 30
+        sendConfig.waitsForConnectivity = false
+        self.sendSession = URLSession(configuration: sendConfig)
+
+        let pollConfig = URLSessionConfiguration.ephemeral
+        pollConfig.timeoutIntervalForRequest = 35
+        pollConfig.timeoutIntervalForResource = 45
+        pollConfig.waitsForConnectivity = false
+        self.pollingSession = URLSession(configuration: pollConfig)
+    }
 
     // MARK: - 사진 전송
 
@@ -63,7 +81,7 @@ actor TelegramService {
             boundary: boundary
         )
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await sendSession.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw SendError.networkError(statusCode: 0)
@@ -120,7 +138,7 @@ actor TelegramService {
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await sendSession.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw SendError.networkError(statusCode: 0)
@@ -160,7 +178,7 @@ actor TelegramService {
         request.httpMethod = "GET"
         request.timeoutInterval = TimeInterval(timeout + 15)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await pollingSession.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw SendError.networkError(statusCode: 0)
@@ -203,7 +221,7 @@ actor TelegramService {
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        _ = try? await URLSession.shared.data(for: request)
+        _ = try? await sendSession.data(for: request)
     }
 
     // MARK: - 연결 테스트 (Bot 이름 반환)
@@ -214,7 +232,7 @@ actor TelegramService {
             throw SendError.telegramApiError(description: "잘못된 URL")
         }
 
-        let (data, response) = try await URLSession.shared.data(from: url)
+        let (data, response) = try await sendSession.data(from: url)
 
         guard let httpResponse = response as? HTTPURLResponse,
               httpResponse.statusCode == 200 else {

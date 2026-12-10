@@ -1,5 +1,5 @@
 import Foundation
-import Vision
+@preconcurrency import Vision
 import CoreGraphics
 import AppKit
 import ApplicationServices
@@ -125,14 +125,46 @@ final class ErrorBannerService: Sendable {
         guard detectErrorBanner || detectNotificationPopups || detectSessionExpired else {
             return ScreenAnalysisResult(errorBanner: nil, notificationPopups: [], sessionExpired: nil)
         }
-        return await Task.detached(priority: .userInitiated) { [self] in
-            self.analyzeScreenSync(
+
+        // 전체 화면 OCR 입력은 최대 폭 1920px로 제한해 고해상도 Vision 행/과부하 방지
+        let ocrImage = resizeImage(cgImage, maxWidth: 1920) ?? cgImage
+
+        // 1차 전체 화면 OCR (최대 12초 하드 타임아웃 + CPU 실행으로 Metal/ANE 데드락 차단)
+        let observations = await performTextRecognition(
+            in: ocrImage,
+            minimumTextHeight: 0.005,
+            timeoutSeconds: 12.0
+        )
+
+        let bannerResult = detectErrorBanner
+            ? findErrorBanner(in: cgImage, observations: observations)
+            : nil
+        var popupResults = detectNotificationPopups
+            ? findNotificationPopups(in: cgImage, observations: observations)
+            : []
+
+        // 2차 보강: 전체 화면 OCR에서 작은 파란/녹색 토스트 텍스트를 놓친 경우
+        // 색상 블록 후보 영역만 원본에서 잘라 최대 폭 900px 이하로 정밀 OCR 보강
+        if detectNotificationPopups {
+            let colorDetected = await findNotificationPopupsViaColorRegions(
                 in: cgImage,
-                detectErrorBanner: detectErrorBanner,
-                detectNotificationPopups: detectNotificationPopups,
-                detectSessionExpired: detectSessionExpired
+                existingPopups: popupResults
             )
-        }.value
+            if !colorDetected.isEmpty {
+                popupResults.append(contentsOf: colorDetected)
+                popupResults.sort { $0.normalizedBounds.midY > $1.normalizedBounds.midY }
+            }
+        }
+
+        let sessionResult = detectSessionExpired
+            ? findSessionExpired(in: observations)
+            : nil
+
+        return ScreenAnalysisResult(
+            errorBanner: bannerResult,
+            notificationPopups: popupResults,
+            sessionExpired: sessionResult
+        )
     }
 
     func detectErrorBanner(in cgImage: CGImage) async -> ErrorBannerDetection? {
@@ -153,58 +185,57 @@ final class ErrorBannerService: Sendable {
         ).notificationPopups
     }
 
-    private func analyzeScreenSync(
+    // MARK: - 타임아웃 및 CPU 전용 실행이 보장된 Vision OCR 래퍼
+
+    private func performTextRecognition(
         in cgImage: CGImage,
-        detectErrorBanner: Bool,
-        detectNotificationPopups: Bool,
-        detectSessionExpired: Bool
-    ) -> ScreenAnalysisResult {
+        minimumTextHeight: Float,
+        timeoutSeconds: TimeInterval
+    ) async -> [VNRecognizedTextObservation] {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
+        // .fast 모드는 디지털 화면 스크린샷 영문 UI 인식에 최적화되어 있으며
+        // .accurate(Revision3 ANE 모델)의 콜드 스타트 지연/데드락을 근본적으로 회피함 (~0.03~0.05초)
+        request.recognitionLevel = .fast
         request.recognitionLanguages = ["en-US"]
         request.usesLanguageCorrection = true
-        // 전체 화면 속 작은 토스트 알림 텍스트(높이 0.5% 내외)도 놓치지 않도록 최소 높이 제한 해제
-        request.minimumTextHeight = 0.0
+        request.minimumTextHeight = minimumTextHeight
 
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            logger.error("Vision OCR 실행 실패: \(error.localizedDescription)")
-            return ScreenAnalysisResult(errorBanner: nil, notificationPopups: [], sessionExpired: nil)
-        }
+        return await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var isResumed = false
 
-        let observations = request.results ?? []
+            func finish(_ results: [VNRecognizedTextObservation]) {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !isResumed else { return }
+                isResumed = true
+                continuation.resume(returning: results)
+            }
 
-        let bannerResult = detectErrorBanner
-            ? findErrorBanner(in: cgImage, observations: observations)
-            : nil
-        var popupResults = detectNotificationPopups
-            ? findNotificationPopups(in: cgImage, observations: observations)
-            : []
+            // 하드 타임아웃 타이머
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds) { [self] in
+                lock.lock()
+                let alreadyDone = isResumed
+                lock.unlock()
+                if !alreadyDone {
+                    self.logger.error("Vision OCR 타임아웃 (\(timeoutSeconds, format: .fixed(precision: 1))초) — 요청 취소 후 진행")
+                    request.cancel()
+                    finish([])
+                }
+            }
 
-        // 2차 보강: 전체 화면 OCR에서 작은 파란/녹색 토스트 텍스트를 놓친 경우
-        // 색상 블록 후보 영역만 잘라 3배 확대(upscale) 후 정밀 OCR로 보강
-        if detectNotificationPopups {
-            let colorDetected = findNotificationPopupsViaColorRegions(
-                in: cgImage,
-                existingPopups: popupResults
-            )
-            if !colorDetected.isEmpty {
-                popupResults.append(contentsOf: colorDetected)
-                popupResults.sort { $0.normalizedBounds.midY > $1.normalizedBounds.midY }
+            // 백그라운드 큐에서 동기 OCR 실행
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                do {
+                    try handler.perform([request])
+                    finish(request.results ?? [])
+                } catch {
+                    self.logger.error("Vision OCR 실행 실패: \(error.localizedDescription)")
+                    finish([])
+                }
             }
         }
-
-        let sessionResult = detectSessionExpired
-            ? findSessionExpired(in: observations)
-            : nil
-
-        return ScreenAnalysisResult(
-            errorBanner: bannerResult,
-            notificationPopups: popupResults,
-            sessionExpired: sessionResult
-        )
     }
 
     private func findErrorBanner(
@@ -408,12 +439,12 @@ final class ErrorBannerService: Sendable {
         return verticalGap <= verticalTolerance && horizontallyAligned
     }
 
-    // MARK: - 2차 보강: 색상 블록 스캔 + 크롭 확대(3x) 정밀 OCR
+    // MARK: - 2차 보강: 색상 블록 스캔 + 크롭 안전 확대 정밀 OCR
 
     private func findNotificationPopupsViaColorRegions(
         in cgImage: CGImage,
         existingPopups: [NotificationPopupDetection]
-    ) -> [NotificationPopupDetection] {
+    ) async -> [NotificationPopupDetection] {
         let gw = 160
         let gh = 90
         var pixels = [UInt8](repeating: 0, count: gw * gh * 4)
@@ -451,7 +482,8 @@ final class ErrorBannerService: Sendable {
                 }
             }
 
-            let blobs = extractColorBlobs(mask: mask, width: gw, height: gh)
+            // 색상당 최대 3개 후보만 검사해 과도한 OCR 호출 방지
+            let blobs = Array(extractColorBlobs(mask: mask, width: gw, height: gh).prefix(3))
             for blob in blobs {
                 let visionBounds = CGRect(
                     x: blob.minX,
@@ -482,23 +514,17 @@ final class ErrorBannerService: Sendable {
 
                 guard cropRect.width >= 20, cropRect.height >= 12,
                       let cropped = cgImage.cropping(to: cropRect),
-                      let upscaled = upscaleImage(cropped, scale: 3) else {
+                      let patchImage = preparePatchForOCR(cropped, maxWidth: 900) else {
                     continue
                 }
 
-                // 확대된 토스트 패치에서 정밀 OCR 실행
-                let request = VNRecognizeTextRequest()
-                request.recognitionLevel = .accurate
-                request.recognitionLanguages = ["en-US"]
-                request.usesLanguageCorrection = true
-                request.minimumTextHeight = 0.0
-
-                let handler = VNImageRequestHandler(cgImage: upscaled, options: [:])
-                guard (try? handler.perform([request])) != nil,
-                      let patchObservations = request.results,
-                      !patchObservations.isEmpty else {
-                    continue
-                }
+                // 확대된 토스트 패치에서 타임아웃 보호된 정밀 OCR 실행 (패치당 최대 4초)
+                let patchObservations = await performTextRecognition(
+                    in: patchImage,
+                    minimumTextHeight: 0.05,
+                    timeoutSeconds: 4.0
+                )
+                guard !patchObservations.isEmpty else { continue }
 
                 var matchedTexts: [String] = []
                 for obs in patchObservations {
@@ -592,9 +618,29 @@ final class ErrorBannerService: Sendable {
         return blobs
     }
 
-    private func upscaleImage(_ cgImage: CGImage, scale: Int) -> CGImage? {
-        let newW = cgImage.width * scale
-        let newH = cgImage.height * scale
+    private func resizeImage(_ cgImage: CGImage, maxWidth: Int) -> CGImage? {
+        guard cgImage.width > maxWidth else { return cgImage }
+        let ratio = Double(maxWidth) / Double(cgImage.width)
+        let newW = maxWidth
+        let newH = max(1, Int(Double(cgImage.height) * ratio))
+        return redrawImage(cgImage, width: newW, height: newH)
+    }
+
+    /// 작은 토스트 패치는 최대 maxWidth 상한 이내에서만 확대, 이미 크면 축소
+    private func preparePatchForOCR(_ cgImage: CGImage, maxWidth: Int) -> CGImage? {
+        if cgImage.width > maxWidth {
+            return resizeImage(cgImage, maxWidth: maxWidth)
+        }
+        if cgImage.width >= 450 {
+            return cgImage
+        }
+        let scale = min(3.0, Double(maxWidth) / Double(max(1, cgImage.width)))
+        let newW = max(1, Int(Double(cgImage.width) * scale))
+        let newH = max(1, Int(Double(cgImage.height) * scale))
+        return redrawImage(cgImage, width: newW, height: newH)
+    }
+
+    private func redrawImage(_ cgImage: CGImage, width newW: Int, height newH: Int) -> CGImage? {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,

@@ -17,7 +17,15 @@ macOS 메뉴바 앱 — 주기적으로 화면을 캡쳐해 Telegram으로 자�
 
 ## 버전
 
-- **최신**: v0.5.2 (2026-12-10)
+- **최신**: v0.5.3 (2026-12-11)
+  - **"전송 중..." 영구 멈춤(Hang) 버그 근본 수정**:
+    - Vision OCR을 `.accurate`(Revision3 ANE 모델, 콜드 스타트 지연/데드락 유발) → `.fast`(스크린샷 UI 최적화, ~0.03~0.09초)로 전환하고 12초 하드 타임아웃 + `request.cancel()` 적용
+    - 전체 화면 OCR 입력 최대 폭 `1920px` 제한, `minimumTextHeight = 0.005`, 2차 크롭 최대 폭 `900px` 상한 적용
+    - `TelegramService` 전송 전용 `URLSession`(리소스 타임아웃 30초)과 롱폴링 전용 세션 완전 분리
+    - `CaptureService` ScreenCaptureKit 호출 15초 하드 타임아웃 및 중복 `SCShareableContent` XPC 제거
+    - `AppCoordinator` 전체 90초 Watchdog 자동 복구 추가
+
+- v0.5.2 (2026-12-10)
   - 파란색(`Connected`)·녹색(`Order Completed`) 알림 팝업 감지 정확도 대폭 개선:
     - Retina 물리 픽셀 해상도 캡쳐 적용 및 Vision OCR 최소 글자 높이 제한 해제(`minimumTextHeight = 0.0`)
     - 2차 색상영역 블록 스캔 + 3배 확대(upscale) 정밀 OCR 보강
@@ -83,7 +91,7 @@ chmod +x build.sh
 ./build.sh
 ```
 
-빌드 완료 후 `ScreenWatcher-v0.5.2-arm64.zip` 파일이 생성됩니다.
+빌드 완료 후 `ScreenWatcher-v0.5.3-arm64.zip` 파일이 생성됩니다.
 
 ## 설치
 
@@ -299,5 +307,5 @@ MIT
 
 ---
 
-**마지막 업데이트**: 2026-12-10 (v0.5.2)
+**마지막 업데이트**: 2026-12-11 (v0.5.3)
 

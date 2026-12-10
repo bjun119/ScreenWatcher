@@ -36,8 +36,8 @@ actor CaptureService {
 
     /// JPEG 압축을 생략한 경량 CGImage 캡쳐 (팝업 소멸 폴링용)
     func captureMainDisplayImageOnly() async throws -> (cgImage: CGImage, displayBounds: CGRect) {
-        // 권한 확인
-        guard await hasScreenCapturePermission() else {
+        // 권한 확인 (중복 SCShareableContent XPC 호출 대신 즉시 조회)
+        guard CGPreflightScreenCaptureAccess() else {
             throw SendError.capturePermissionDenied
         }
 
@@ -48,9 +48,11 @@ actor CaptureService {
 
         let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            content = try await withCaptureTimeout(seconds: 15) {
+                try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            }
         } catch {
-            logger.error("SCShareableContent 로드 실패: \(error.localizedDescription)")
+            logger.error("SCShareableContent 로드 실패/타임아웃: \(error.localizedDescription)")
             throw SendError.captureFailure(underlying: error)
         }
 
@@ -73,17 +75,62 @@ actor CaptureService {
 
         let cgImage: CGImage
         do {
-            cgImage = try await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: config
-            )
+            cgImage = try await withCaptureTimeout(seconds: 15) {
+                try await SCScreenshotManager.captureImage(
+                    contentFilter: filter,
+                    configuration: config
+                )
+            }
         } catch {
-            logger.error("SCScreenshotManager 캡쳐 실패: \(error.localizedDescription)")
+            logger.error("SCScreenshotManager 캡쳐 실패/타임아웃: \(error.localizedDescription)")
             throw SendError.captureFailure(underlying: error)
         }
 
         let displayBounds = CGDisplayBounds(display.displayID)
         return (cgImage: cgImage, displayBounds: displayBounds)
+    }
+
+    // MARK: - ScreenCaptureKit 하드 타임아웃 래퍼 (XPC 영구 대기 방지)
+
+    private func withCaptureTimeout<T: Sendable>(
+        seconds: TimeInterval,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            let lock = NSLock()
+            var isResumed = false
+
+            func finish(_ result: Result<T, Error>) {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !isResumed else { return }
+                isResumed = true
+                continuation.resume(with: result)
+            }
+
+            let opTask = Task {
+                do {
+                    let value = try await operation()
+                    finish(.success(value))
+                } catch {
+                    finish(.failure(error))
+                }
+            }
+
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) {
+                lock.lock()
+                let alreadyDone = isResumed
+                lock.unlock()
+                if !alreadyDone {
+                    opTask.cancel()
+                    finish(.failure(NSError(
+                        domain: "com.screenwatcher.capture",
+                        code: -1001,
+                        userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit 응답 타임아웃 (\(Int(seconds))초)"]
+                    )))
+                }
+            }
+        }
     }
 
     func encodeToJPEG(_ cgImage: CGImage) throws -> Data {

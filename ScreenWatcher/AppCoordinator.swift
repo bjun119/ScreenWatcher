@@ -14,6 +14,9 @@ final class AppCoordinator: ObservableObject {
     private let logger = Logger(subsystem: "com.screenwatcher.app", category: "Coordinator")
 
     private var reminderTimer: Timer?
+    private var sendingStartedAt: Date?
+    private var activeSendTask: Task<Void, Never>?
+    private let maxSendDurationSeconds: TimeInterval = 90
 
     // MARK: - 발행 속성 (메뉴바 UI 업데이트용)
 
@@ -118,13 +121,68 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    // MARK: - 캡쳐 + 전송 핵심 로직
+    // MARK: - 캡쳐 + 전송 핵심 로직 (90초 Watchdog으로 영구 멈춤 방지)
 
     private func performCaptureSend() async {
-        guard !isSending else { return }
+        if isSending {
+            if let startedAt = sendingStartedAt,
+               Date().timeIntervalSince(startedAt) >= maxSendDurationSeconds {
+                logger.error("이전 전송 작업이 \(Int(self.maxSendDurationSeconds))초 이상 응답 없음 — 강제 복구 후 재시작")
+                activeSendTask?.cancel()
+                activeSendTask = nil
+                isSending = false
+                sendingStartedAt = nil
+            } else {
+                return
+            }
+        }
+
+        let runID = UUID()
         isSending = true
-        defer { isSending = false }
+        sendingStartedAt = Date()
         updateMenuBarIcon()
+
+        let workTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.executeCaptureAndSendPipeline()
+        }
+        activeSendTask = workTask
+
+        // 90초 Watchdog: 어떤 내부 API가 영구 행에 빠져도 isSending 상태를 반드시 복구
+        let watchdogTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(nanoseconds: UInt64(self.maxSendDurationSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            if self.isSending, self.activeSendTask == workTask {
+                self.logger.error("캡쳐/전송 Watchdog 타임아웃 (\(Int(self.maxSendDurationSeconds))초, id=\(runID.uuidString)) — 강제 복구")
+                workTask.cancel()
+                self.activeSendTask = nil
+                self.isSending = false
+                self.sendingStartedAt = nil
+                self.lastResult = .failure(
+                    error: .captureFailure(underlying: NSError(
+                        domain: "com.screenwatcher.watchdog",
+                        code: -1001,
+                        userInfo: [NSLocalizedDescriptionKey: "캡쳐/전송 시간 초과(90초)로 자동 복구됨"]
+                    )),
+                    at: Date()
+                )
+                self.updateMenuBarIcon()
+            }
+        }
+
+        await workTask.value
+        watchdogTask.cancel()
+
+        if activeSendTask == workTask {
+            activeSendTask = nil
+            isSending = false
+            sendingStartedAt = nil
+            updateMenuBarIcon()
+        }
+    }
+
+    private func executeCaptureAndSendPipeline() async {
 
         do {
             let captured = try await CaptureService.shared.captureMainDisplayWithMetadata()
@@ -208,11 +266,10 @@ final class AppCoordinator: ObservableObject {
 
                 // 2) 녹색/파란색 알림 팝업 감지 → 1회 클릭 후 없어질 때까지 포인터 이동 → 최종 캡쳐
                 if shouldDismissPopups && !popupsToDismiss.isEmpty {
-                    let dismissedData = try await dismissNotificationPopupsAndRecapture(
+                    if let finalJPEG = try? await dismissNotificationPopupsAndRecapture(
                         initialPopups: popupsToDismiss,
                         displayBounds: latestBounds
-                    )
-                    if let finalJPEG = dismissedData {
+                    ) {
                         imageDataToSend = finalJPEG
                     }
                 }
