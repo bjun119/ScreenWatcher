@@ -60,9 +60,12 @@ actor CaptureService {
 
         let config = SCStreamConfiguration()
         let maxDimension = 3840
-        let scale = min(1.0, Double(maxDimension) / Double(max(display.width, display.height)))
-        config.width = Int(Double(display.width) * scale)
-        config.height = Int(Double(display.height) * scale)
+        let mode = CGDisplayCopyDisplayMode(display.displayID)
+        let pixelWidth = mode.map { max($0.pixelWidth, display.width) } ?? display.width
+        let pixelHeight = mode.map { max($0.pixelHeight, display.height) } ?? display.height
+        let scale = min(1.0, Double(maxDimension) / Double(max(pixelWidth, pixelHeight)))
+        config.width = Int(Double(pixelWidth) * scale)
+        config.height = Int(Double(pixelHeight) * scale)
         config.scalesToFit = true
         config.showsCursor = false
 
@@ -123,7 +126,7 @@ actor CaptureService {
         // IOPMAssertionDeclareUserActivity는 잠자기 방지 API이므로 사용 불가
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        task.arguments = ["-u", "-t", "35"]
+        task.arguments = ["-u", "-t", "45"]
         try? task.run()
 
         didWakeDisplay = true

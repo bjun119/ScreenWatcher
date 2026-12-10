@@ -158,7 +158,17 @@ final class AppCoordinator: ObservableObject {
                             in: latestBounds
                         )
                         if clicked {
-                            logger.info("배너 중앙 클릭 완료 — 5초 대기 후 재캡쳐")
+                            logger.info("배너 중앙 클릭 완료 — 커서를 배너 위쪽으로 이동 후 5초 대기")
+                            // 빨간 배너 자리에 새로 뜰 파란색 Connected 배너 위에 커서가 호버되지 않도록
+                            // 같은 브라우저 창 내부(배너 바로 위쪽)로 커서를 즉시 빼둠
+                            let safeY = min(0.88, detection.normalizedCenter.y + 0.14)
+                            let safeX = min(max(0.08, detection.normalizedCenter.x), 0.92)
+                            let awayPoint = ErrorBannerService.shared.screenPoint(
+                                for: CGPoint(x: safeX, y: safeY),
+                                in: latestBounds
+                            )
+                            ErrorBannerService.shared.movePointer(to: awayPoint)
+
                             try? await Task.sleep(nanoseconds: 5_000_000_000)
                             let recaptured = try await CaptureService.shared.captureMainDisplayWithMetadata()
                             latestImage = recaptured.cgImage
@@ -166,9 +176,28 @@ final class AppCoordinator: ObservableObject {
                             imageDataToSend = recaptured.jpegData
                             captionNotes.append("🔄 연결 오류 배너 감지 → 자동 클릭 후 재캡쳐")
 
-                            // 재캡쳐 직후 새로 뜬 녹색/파란색 알림 팝업 여부 재확인
+                            // 재캡쳐 직후 새로 뜬 파란색/녹색 알림 팝업 확인
+                            // (빨간 배너 소멸 후 1~3초 늦게 파란 배너가 뜨는 경우도 포착)
                             if shouldDismissPopups {
                                 popupsToDismiss = await ErrorBannerService.shared.detectNotificationPopups(in: latestImage)
+                                if popupsToDismiss.isEmpty {
+                                    for retry in 1...2 {
+                                        try? await Task.sleep(nanoseconds: 1_500_000_000)  // 1.5초 대기
+                                        let followUp = try await CaptureService.shared.captureMainDisplayImageOnly()
+                                        latestImage = followUp.cgImage
+                                        latestBounds = followUp.displayBounds
+                                        let found = await ErrorBannerService.shared.detectNotificationPopups(in: latestImage)
+                                        if !found.isEmpty {
+                                            logger.info("빨간 배너 복구 후 지연 출현한 알림 팝업 감지 (\(retry)차 재확인)")
+                                            popupsToDismiss = found
+                                            break
+                                        }
+                                    }
+                                    // 지연 확인 중 팝업이 없었더라도 가장 최신 화면으로 전송
+                                    if popupsToDismiss.isEmpty {
+                                        imageDataToSend = try await CaptureService.shared.encodeToJPEG(latestImage)
+                                    }
+                                }
                             }
                         }
                     } else {

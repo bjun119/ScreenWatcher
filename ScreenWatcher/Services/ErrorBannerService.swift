@@ -163,8 +163,8 @@ final class ErrorBannerService: Sendable {
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["en-US"]
         request.usesLanguageCorrection = true
-        // 큰 해상도(4K 등) 화면에서도 작은 토스트 알림 텍스트를 놓치지 않도록 낮게 설정
-        request.minimumTextHeight = 0.008
+        // 전체 화면 속 작은 토스트 알림 텍스트(높이 0.5% 내외)도 놓치지 않도록 최소 높이 제한 해제
+        request.minimumTextHeight = 0.0
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         do {
@@ -174,16 +174,28 @@ final class ErrorBannerService: Sendable {
             return ScreenAnalysisResult(errorBanner: nil, notificationPopups: [], sessionExpired: nil)
         }
 
-        guard let observations = request.results, !observations.isEmpty else {
-            return ScreenAnalysisResult(errorBanner: nil, notificationPopups: [], sessionExpired: nil)
-        }
+        let observations = request.results ?? []
 
         let bannerResult = detectErrorBanner
             ? findErrorBanner(in: cgImage, observations: observations)
             : nil
-        let popupResults = detectNotificationPopups
+        var popupResults = detectNotificationPopups
             ? findNotificationPopups(in: cgImage, observations: observations)
             : []
+
+        // 2차 보강: 전체 화면 OCR에서 작은 파란/녹색 토스트 텍스트를 놓친 경우
+        // 색상 블록 후보 영역만 잘라 3배 확대(upscale) 후 정밀 OCR로 보강
+        if detectNotificationPopups {
+            let colorDetected = findNotificationPopupsViaColorRegions(
+                in: cgImage,
+                existingPopups: popupResults
+            )
+            if !colorDetected.isEmpty {
+                popupResults.append(contentsOf: colorDetected)
+                popupResults.sort { $0.normalizedBounds.midY > $1.normalizedBounds.midY }
+            }
+        }
+
         let sessionResult = detectSessionExpired
             ? findSessionExpired(in: observations)
             : nil
@@ -396,6 +408,210 @@ final class ErrorBannerService: Sendable {
         return verticalGap <= verticalTolerance && horizontallyAligned
     }
 
+    // MARK: - 2차 보강: 색상 블록 스캔 + 크롭 확대(3x) 정밀 OCR
+
+    private func findNotificationPopupsViaColorRegions(
+        in cgImage: CGImage,
+        existingPopups: [NotificationPopupDetection]
+    ) -> [NotificationPopupDetection] {
+        let gw = 160
+        let gh = 90
+        var pixels = [UInt8](repeating: 0, count: gw * gh * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: gw,
+            height: gh,
+            bitsPerComponent: 8,
+            bytesPerRow: gw * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return []
+        }
+
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: gw, height: gh))
+
+        var results: [NotificationPopupDetection] = []
+        let imgW = CGFloat(cgImage.width)
+        let imgH = CGFloat(cgImage.height)
+
+        for targetKind in [NotificationPopupKind.blue, NotificationPopupKind.green] {
+            let colorType: ToastBackgroundColor = (targetKind == .blue) ? .blue : .green
+            var mask = Array(repeating: false, count: gw * gh)
+
+            for i in 0..<(gw * gh) {
+                let offset = i * 4
+                let r = Int(pixels[offset])
+                let g = Int(pixels[offset + 1])
+                let b = Int(pixels[offset + 2])
+                if matchesToastPixel(r: r, g: g, b: b, color: colorType) {
+                    mask[i] = true
+                }
+            }
+
+            let blobs = extractColorBlobs(mask: mask, width: gw, height: gh)
+            for blob in blobs {
+                let visionBounds = CGRect(
+                    x: blob.minX,
+                    y: 1.0 - blob.maxY,
+                    width: blob.width,
+                    height: blob.height
+                )
+
+                // 이미 1차 전체 OCR에서 같은 영역이 감지된 경우 중복 OCR 생략
+                if existingPopups.contains(where: { $0.normalizedBounds.intersects(visionBounds) }) {
+                    continue
+                }
+
+                // 크롭 영역 계산 (CGImage 좌상단 원점, 약간의 여백 포함)
+                let padX = 0.008
+                let padY = 0.008
+                let normMinX = max(0.0, blob.minX - padX)
+                let normMaxX = min(1.0, blob.maxX + padX)
+                let normMinYTop = max(0.0, blob.minY - padY)
+                let normMaxYTop = min(1.0, blob.maxY + padY)
+
+                let cropRect = CGRect(
+                    x: normMinX * imgW,
+                    y: normMinYTop * imgH,
+                    width: (normMaxX - normMinX) * imgW,
+                    height: (normMaxYTop - normMinYTop) * imgH
+                ).integral
+
+                guard cropRect.width >= 20, cropRect.height >= 12,
+                      let cropped = cgImage.cropping(to: cropRect),
+                      let upscaled = upscaleImage(cropped, scale: 3) else {
+                    continue
+                }
+
+                // 확대된 토스트 패치에서 정밀 OCR 실행
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                request.recognitionLanguages = ["en-US"]
+                request.usesLanguageCorrection = true
+                request.minimumTextHeight = 0.0
+
+                let handler = VNImageRequestHandler(cgImage: upscaled, options: [:])
+                guard (try? handler.perform([request])) != nil,
+                      let patchObservations = request.results,
+                      !patchObservations.isEmpty else {
+                    continue
+                }
+
+                var matchedTexts: [String] = []
+                for obs in patchObservations {
+                    guard let text = obs.topCandidates(1).first?.string else { continue }
+                    if let sig = matchPopupSignature(for: text), sig.kind == targetKind {
+                        matchedTexts.append(text)
+                    } else if targetKind == .blue {
+                        // 극도로 작은 해상도에서 "established."만 단독 줄로 읽히는 경우 보강
+                        let lower = text.lowercased()
+                        if lower.contains("established") || lower.contains("connection") {
+                            matchedTexts.append(text)
+                        }
+                    }
+                }
+
+                guard !matchedTexts.isEmpty else { continue }
+
+                results.append(NotificationPopupDetection(
+                    kind: targetKind,
+                    normalizedBounds: visionBounds,
+                    matchedTexts: matchedTexts
+                ))
+            }
+        }
+
+        results.sort { $0.normalizedBounds.midY > $1.normalizedBounds.midY }
+
+        if !results.isEmpty {
+            let summary = results.map { "\($0.kind.rawValue): \($0.matchedTexts.joined(separator: " / "))" }
+            logger.info("2차 색상영역 확대 OCR로 알림 팝업 감지 (\(results.count)개): \(summary.joined(separator: " || "))")
+        }
+
+        return results
+    }
+
+    private func extractColorBlobs(mask: [Bool], width gw: Int, height gh: Int) -> [CGRect] {
+        var visited = Array(repeating: false, count: gw * gh)
+        var blobs: [CGRect] = []
+
+        for y in 0..<gh {
+            for x in 0..<gw {
+                let startIdx = y * gw + x
+                guard mask[startIdx] && !visited[startIdx] else { continue }
+
+                var queue = [(x, y)]
+                visited[startIdx] = true
+                var minX = x, maxX = x, minY = y, maxY = y
+                var pixelCount = 0
+
+                while !queue.isEmpty {
+                    let (cx, cy) = queue.removeFirst()
+                    pixelCount += 1
+                    minX = min(minX, cx); maxX = max(maxX, cx)
+                    minY = min(minY, cy); maxY = max(maxY, cy)
+
+                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nx = cx + dx
+                        let ny = cy + dy
+                        if nx >= 0 && nx < gw && ny >= 0 && ny < gh {
+                            let ni = ny * gw + nx
+                            if mask[ni] && !visited[ni] {
+                                visited[ni] = true
+                                queue.append((nx, ny))
+                            }
+                        }
+                    }
+                }
+
+                let bw = maxX - minX + 1
+                let bh = maxY - minY + 1
+                let normW = Double(bw) / Double(gw)
+                let normH = Double(bh) / Double(gh)
+                let fillRatio = Double(pixelCount) / Double(bw * bh)
+                let aspectRatio = normW / max(normH, 0.001)
+
+                // 토스트 배너 크기·비율 조건 (작은 버튼이나 전체 배경 제외, 울트라와이드 지원)
+                if normW >= 0.045 && normW <= 0.45 &&
+                    normH >= 0.025 && normH <= 0.25 &&
+                    fillRatio >= 0.45 &&
+                    aspectRatio >= 1.0 && aspectRatio <= 7.0 {
+                    blobs.append(CGRect(
+                        x: Double(minX) / Double(gw),
+                        y: Double(minY) / Double(gh),
+                        width: normW,
+                        height: normH
+                    ))
+                }
+            }
+        }
+
+        return blobs
+    }
+
+    private func upscaleImage(_ cgImage: CGImage, scale: Int) -> CGImage? {
+        let newW = cgImage.width * scale
+        let newH = cgImage.height * scale
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: newW,
+            height: newH,
+            bitsPerComponent: 8,
+            bytesPerRow: newW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: newW, height: newH))
+        return ctx.makeImage()
+    }
+
     // MARK: - 지갑 세션 만료 / 재인증 화면 감지
 
     private func findSessionExpired(
@@ -558,26 +774,27 @@ final class ErrorBannerService: Sendable {
             let g = Int(pixels[offset + 1])
             let b = Int(pixels[offset + 2])
 
-            let isMatch: Bool
-            switch color {
-            case .red:
-                // 어두운 적갈색/빨강 오류 배너 배경 판별
-                isMatch = r >= 45 && r > Int(Double(g) * 1.45) && r > Int(Double(b) * 1.45)
-            case .blue:
-                // 어두운 남색/파란색 Connected 알림 배너 배경 판별
-                isMatch = b >= 50 && b > Int(Double(r) * 1.45) && b > Int(Double(g) * 1.15)
-            case .green:
-                // 어두운 녹색 Order Completed 알림 배너 배경 판별
-                isMatch = g >= 35 && g > Int(Double(r) * 1.35) && g > Int(Double(b) * 1.35)
-            }
-
-            if isMatch {
+            if matchesToastPixel(r: r, g: g, b: b, color: color) {
                 matchedPixels += 1
             }
         }
 
         let ratio = Double(matchedPixels) / Double(totalPixels)
         return ratio >= 0.15
+    }
+
+    private func matchesToastPixel(r: Int, g: Int, b: Int, color: ToastBackgroundColor) -> Bool {
+        switch color {
+        case .red:
+            // 어두운 적갈색/빨강 오류 배너 배경 판별
+            return r >= 45 && r > Int(Double(g) * 1.45) && r > Int(Double(b) * 1.45)
+        case .blue:
+            // 어두운 남색/파란색 Connected 알림 배너 배경 판별
+            return b >= 50 && b > Int(Double(r) * 1.45) && b > Int(Double(g) * 1.15)
+        case .green:
+            // 어두운 녹색 Order Completed 알림 배너 배경 판별
+            return g >= 35 && g > Int(Double(r) * 1.35) && g > Int(Double(b) * 1.35)
+        }
     }
 
     // MARK: - 배너 중앙 마우스 클릭 & 포인터 이동
@@ -602,7 +819,7 @@ final class ErrorBannerService: Sendable {
         moveEvent.post(tap: .cghidEventTap)
     }
 
-    /// 감지된 팝업 바깥의 안전한 기준 화면 좌표 계산 (포인터 이동용)
+    /// 감지된 팝업 바깥이면서 같은 브라우저 창 내부에 머무는 안전한 기준 화면 좌표 계산
     func safeOutsideAnchorPoint(
         avoiding popups: [NotificationPopupDetection],
         in displayBounds: CGRect
@@ -611,9 +828,17 @@ final class ErrorBannerService: Sendable {
             return CGPoint(x: displayBounds.midX, y: displayBounds.midY)
         }
         let unionBox = popups.dropFirst().reduce(first.normalizedBounds) { $0.union($1.normalizedBounds) }
-        // 팝업이 화면 오른쪽에 있으면 왼쪽 25% 지점, 왼쪽에 있으면 오른쪽 75% 지점으로 이동
-        let anchorNormX: CGFloat = unionBox.midX >= 0.5 ? 0.25 : 0.75
-        let anchorNormY: CGFloat = 0.5
+
+        // 멀티 창 환경에서 반대쪽 창으로 넘어가지 않도록 같은 X축(팝업 중앙~약간 안쪽)을 유지하고
+        // 팝업 바로 위쪽(Vision 좌표계 +Y)으로 화면 높이의 12% 떨어진 지점을 기준점으로 사용
+        let anchorNormX = min(max(0.08, unionBox.midX), 0.92)
+        let aboveY = unionBox.maxY + 0.12
+        let anchorNormY: CGFloat
+        if aboveY <= 0.88 {
+            anchorNormY = aboveY
+        } else {
+            anchorNormY = max(0.12, unionBox.minY - 0.12)
+        }
         return screenPoint(for: CGPoint(x: anchorNormX, y: anchorNormY), in: displayBounds)
     }
 
