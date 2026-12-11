@@ -136,9 +136,16 @@ final class ErrorBannerService: Sendable {
             timeoutSeconds: 12.0
         )
 
-        let bannerResult = detectErrorBanner
+        var bannerResult = detectErrorBanner
             ? findErrorBanner(in: cgImage, observations: observations)
             : nil
+
+        // 2차 보강 (빨간 오류 배너): 전체 화면 축소(.fast) OCR에서 작은 빨간 배너를 놓친 경우
+        // 붉은 직사각형 블록을 원본에서 잘라 최대 900px로 확대 후 .fast OCR로 정밀 확인
+        if detectErrorBanner && bannerResult == nil {
+            bannerResult = await findErrorBannerViaColorRegions(in: cgImage)
+        }
+
         var popupResults = detectNotificationPopups
             ? findNotificationPopups(in: cgImage, observations: observations)
             : []
@@ -193,8 +200,8 @@ final class ErrorBannerService: Sendable {
         timeoutSeconds: TimeInterval
     ) async -> [VNRecognizedTextObservation] {
         let request = VNRecognizeTextRequest()
-        // .fast 모드는 디지털 화면 스크린샷 영문 UI 인식에 최적화되어 있으며
-        // .accurate(Revision3 ANE 모델)의 콜드 스타트 지연/데드락을 근본적으로 회피함 (~0.03~0.05초)
+        // .fast 모드는 디지털 화면 스크린샷 UI 인식에 최적화되어 있으며
+        // .accurate(Revision3 ANE 모델)의 콜드 스타트 지연(52초)/데드락을 근본적으로 회피함
         request.recognitionLevel = .fast
         request.recognitionLanguages = ["en-US"]
         request.usesLanguageCorrection = true
@@ -518,26 +525,16 @@ final class ErrorBannerService: Sendable {
                     continue
                 }
 
-                // 확대된 토스트 패치에서 타임아웃 보호된 정밀 OCR 실행 (패치당 최대 4초)
-                let patchObservations = await performTextRecognition(
+                // 확대된 토스트 패치에서 .fast OCR 실행 (~0.02초), 미인식 시 색상 반전 패치로 1회 재시도
+                var matchedTexts = await recognizePopupTexts(
                     in: patchImage,
-                    minimumTextHeight: 0.05,
-                    timeoutSeconds: 4.0
+                    targetKind: targetKind
                 )
-                guard !patchObservations.isEmpty else { continue }
-
-                var matchedTexts: [String] = []
-                for obs in patchObservations {
-                    guard let text = obs.topCandidates(1).first?.string else { continue }
-                    if let sig = matchPopupSignature(for: text), sig.kind == targetKind {
-                        matchedTexts.append(text)
-                    } else if targetKind == .blue {
-                        // 극도로 작은 해상도에서 "established."만 단독 줄로 읽히는 경우 보강
-                        let lower = text.lowercased()
-                        if lower.contains("established") || lower.contains("connection") {
-                            matchedTexts.append(text)
-                        }
-                    }
+                if matchedTexts.isEmpty, let inverted = invertImage(patchImage) {
+                    matchedTexts = await recognizePopupTexts(
+                        in: inverted,
+                        targetKind: targetKind
+                    )
                 }
 
                 guard !matchedTexts.isEmpty else { continue }
@@ -558,6 +555,165 @@ final class ErrorBannerService: Sendable {
         }
 
         return results
+    }
+
+    // MARK: - 2차 보강 (빨간 오류 배너): 색상 블록 스캔 + 크롭 확대 정밀 OCR
+
+    private func findErrorBannerViaColorRegions(in cgImage: CGImage) async -> ErrorBannerDetection? {
+        let gw = 160
+        let gh = 90
+        var pixels = [UInt8](repeating: 0, count: gw * gh * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: gw,
+            height: gh,
+            bitsPerComponent: 8,
+            bytesPerRow: gw * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: gw, height: gh))
+
+        var mask = Array(repeating: false, count: gw * gh)
+        for i in 0..<(gw * gh) {
+            let offset = i * 4
+            let r = Int(pixels[offset])
+            let g = Int(pixels[offset + 1])
+            let b = Int(pixels[offset + 2])
+            if matchesToastPixel(r: r, g: g, b: b, color: .red) {
+                mask[i] = true
+            }
+        }
+
+        let blobs = Array(extractColorBlobs(mask: mask, width: gw, height: gh).prefix(3))
+        guard !blobs.isEmpty else { return nil }
+
+        let imgW = CGFloat(cgImage.width)
+        let imgH = CGFloat(cgImage.height)
+
+        var bestDetection: ErrorBannerDetection?
+        var bestMatchCount = 0
+
+        for blob in blobs {
+            let padX = 0.008
+            let padY = 0.008
+            let normMinX = max(0.0, blob.minX - padX)
+            let normMaxX = min(1.0, blob.maxX + padX)
+            let normMinYTop = max(0.0, blob.minY - padY)
+            let normMaxYTop = min(1.0, blob.maxY + padY)
+
+            let cropRect = CGRect(
+                x: normMinX * imgW,
+                y: normMinYTop * imgH,
+                width: (normMaxX - normMinX) * imgW,
+                height: (normMaxYTop - normMinYTop) * imgH
+            ).integral
+
+            guard cropRect.width >= 20, cropRect.height >= 12,
+                  let cropped = cgImage.cropping(to: cropRect),
+                  let patchImage = preparePatchForOCR(cropped, maxWidth: 900) else {
+                continue
+            }
+
+            var matchedTexts = await recognizeRedBannerTexts(in: patchImage)
+            if matchedTexts.isEmpty, let inverted = invertImage(patchImage) {
+                matchedTexts = await recognizeRedBannerTexts(in: inverted)
+            }
+
+            guard !matchedTexts.isEmpty else { continue }
+
+            let visionBounds = CGRect(
+                x: blob.minX,
+                y: 1.0 - blob.maxY,
+                width: blob.width,
+                height: blob.height
+            )
+
+            if matchedTexts.count > bestMatchCount {
+                bestMatchCount = matchedTexts.count
+                bestDetection = ErrorBannerDetection(
+                    normalizedCenter: CGPoint(x: visionBounds.midX, y: visionBounds.midY),
+                    matchedTexts: matchedTexts
+                )
+            }
+        }
+
+        if let detected = bestDetection {
+            logger.info("2차 색상영역 확대 OCR로 빨간 오류 배너 감지: \(detected.matchedTexts.joined(separator: " | "))")
+        }
+
+        return bestDetection
+    }
+
+    /// 이미 붉은 직사각형 오류 배너로 판별된 크롭 패치에서 미세 OCR 오타를 허용하는 보조 매칭
+    private func matchesRedBannerPatchFallback(_ rawText: String) -> Bool {
+        let normalized = rawText
+            .lowercased()
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 단일 강한 구문 매칭
+        if normalized.contains("retrying") ||
+            normalized.contains("working properly") ||
+            normalized.contains("might not be") ||
+            normalized.contains("try reloading") ||
+            normalized.contains("reloading if") ||
+            normalized.contains("issue persists") {
+            return true
+        }
+
+        // 저해상도 .fast OCR 오타 대비: 붉은 배너 안에서 핵심 토큰 2개 이상 동시 포함
+        let tokens = ["retry", "connect", "might", "not be", "work", "prop", "reload", "issue", "persist"]
+        let hitCount = tokens.filter { normalized.contains($0) }.count
+        return hitCount >= 2
+    }
+
+    private func recognizePopupTexts(
+        in patchImage: CGImage,
+        targetKind: NotificationPopupKind
+    ) async -> [String] {
+        let observations = await performTextRecognition(
+            in: patchImage,
+            minimumTextHeight: 0.0,
+            timeoutSeconds: 4.0
+        )
+        var matched: [String] = []
+        for obs in observations {
+            guard let text = obs.topCandidates(1).first?.string else { continue }
+            if let sig = matchPopupSignature(for: text), sig.kind == targetKind {
+                matched.append(text)
+            } else if targetKind == .blue {
+                let lower = text.lowercased()
+                if lower.contains("established") || lower.contains("connection") ||
+                    lower.contains("connect") || lower.contains("realtim") || lower.contains("estab") {
+                    matched.append(text)
+                }
+            }
+        }
+        return matched
+    }
+
+    private func recognizeRedBannerTexts(
+        in patchImage: CGImage
+    ) async -> [String] {
+        let observations = await performTextRecognition(
+            in: patchImage,
+            minimumTextHeight: 0.0,
+            timeoutSeconds: 4.0
+        )
+        var matched: [String] = []
+        for obs in observations {
+            guard let text = obs.topCandidates(1).first?.string else { continue }
+            if matchSignature(for: text) != nil || matchesRedBannerPatchFallback(text) {
+                matched.append(text)
+            }
+        }
+        return matched
     }
 
     private func extractColorBlobs(mask: [Bool], width gw: Int, height gh: Int) -> [CGRect] {
@@ -626,18 +782,45 @@ final class ErrorBannerService: Sendable {
         return redrawImage(cgImage, width: newW, height: newH)
     }
 
-    /// 작은 토스트 패치는 최대 maxWidth 상한 이내에서만 확대, 이미 크면 축소
+    /// 작은 토스트 패치는 최대 maxWidth 상한 이내에서만 고품질 확대, 이미 크면 축소
     private func preparePatchForOCR(_ cgImage: CGImage, maxWidth: Int) -> CGImage? {
         if cgImage.width > maxWidth {
             return resizeImage(cgImage, maxWidth: maxWidth)
         }
-        if cgImage.width >= 450 {
+        if cgImage.width >= 480 {
             return cgImage
         }
         let scale = min(3.0, Double(maxWidth) / Double(max(1, cgImage.width)))
         let newW = max(1, Int(Double(cgImage.width) * scale))
         let newH = max(1, Int(Double(cgImage.height) * scale))
         return redrawImage(cgImage, width: newW, height: newH)
+    }
+
+    /// 어두운 배경 위 밝은 글자를 흰 배경 위 어두운 글자로 반전 (.fast OCR 보조용)
+    private func invertImage(_ cgImage: CGImage) -> CGImage? {
+        let w = cgImage.width
+        let h = cgImage.height
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        for i in 0..<(w * h) {
+            let o = i * 4
+            pixels[o] = 255 - pixels[o]
+            pixels[o + 1] = 255 - pixels[o + 1]
+            pixels[o + 2] = 255 - pixels[o + 2]
+        }
+        return ctx.makeImage()
     }
 
     private func redrawImage(_ cgImage: CGImage, width newW: Int, height newH: Int) -> CGImage? {

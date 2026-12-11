@@ -6,7 +6,7 @@ set -e
 
 PROJECT_NAME="ScreenWatcher"
 SCHEME="ScreenWatcher"
-VERSION="0.5.3"
+VERSION="0.5.4"
 BUILD_DIR="build"
 
 echo "=== ScreenWatcher 빌드 시작 ==="
